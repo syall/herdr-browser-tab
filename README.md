@@ -71,6 +71,11 @@ which is then shown. A space without a Browser tab, and any other link, goes to 
 mod's link rule only to a personal layout: on the shipped layout, clone it first (`layout.clone`). Links
 in other places of Herdr (notifications, other mods) are not taken.
 
+A Cmd-click inside a program that captures the mouse (Claude Code's full-screen view, vim with `mouse=a`) goes to
+that program, not the Browser tab; Claude Code then opens the link in the default browser. To let Herdr take the
+click, start Claude Code with the environment variable `CLAUDE_CODE_DISABLE_MOUSE=1` (restart running sessions) or
+use its classic view (`/tui default`).
+
 ## The sign-in hook
 
 If `~/.config/herdr-browser-tab/sign-in` exists and is executable, the helper runs it before a space's first page
