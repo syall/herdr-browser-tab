@@ -1,0 +1,50 @@
+#!/usr/bin/python3 -I
+# Test pages for helper.sh on 127.0.0.1 only. Writes its port to argv[1].
+import http.server
+import sys
+import urllib.parse
+
+PAGES = {
+    "/page": """<!doctype html><title>Fixture page</title>
+<input id=f value=""><a id=blank href="/second" target="_blank">new</a>
+<button id=open onclick="window.w = window.open('/second')">open</button>
+<input type=file id=file>""",
+    "/second": "<!doctype html><title>Second page</title><p>second</p>",
+    "/autopopup": "<!doctype html><title>Auto popup</title><script>window.open('/second')</script>",
+    "/fileframe": "<!doctype html><title>File frame</title><iframe src='file:///etc/hosts'></iframe>",
+}
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body, headers=()):
+        b = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path in PAGES:
+            return self.send(200, PAGES[u.path])
+        if u.path == "/setcookie":
+            name = q.get("name", ["c"])[0]
+            return self.send(200, "<title>Cookie set</title>ok", [("Set-Cookie", "%s=1; Path=/; Max-Age=86400" % name)])
+        if u.path == "/basic":
+            return self.send(401, "<title>Need auth</title>no", [("WWW-Authenticate", 'Basic realm="fixture"')])
+        if u.path == "/download":
+            return self.send(200, "file body", [("Content-Disposition", 'attachment; filename="../../evil name.txt"')])
+        return self.send(404, "<title>Not found</title>")
+
+
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+with open(sys.argv[1], "w") as f:
+    f.write(str(s.server_address[1]))
+s.serve_forever()

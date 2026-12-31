@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Fixture extension",
+  "version": "1.0",
+  "description": "Test fixture for the Browser tab helper: bridges page commands to native hosts and tabs.",
+  "permissions": ["nativeMessaging", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {"scripts": ["background.js"], "type": "module"},
+  "content_scripts": [{"matches": ["http://127.0.0.1/*"], "js": ["content.js"], "run_at": "document_end"}]
+}

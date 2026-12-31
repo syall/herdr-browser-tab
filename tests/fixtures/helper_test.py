@@ -1,0 +1,809 @@
+#!/usr/bin/python3 -I
+# The helper driven headless through its files, as helper.sh sets it up: argv = app, wins tool, fake Herdr app, temp.
+# Pages come from a 127.0.0.1 fixture server; the sign-in hook is fixtures/hook.sh. The panel is placed far off
+# screen (x -30000), so nothing shows.
+import json
+import os
+import random
+import shutil
+import signal
+import stat
+import string
+import subprocess
+import sys
+import time
+
+APP, WINS, FAKE, T = sys.argv[1:5]
+HERE = os.path.dirname(os.path.abspath(__file__))
+passed = failed = 0
+
+
+def ok(cond, name, detail=""):
+    global passed, failed
+    if cond:
+        passed += 1
+        print("ok   " + name)
+    else:
+        failed += 1
+        print("FAIL " + name + (("\n     | " + str(detail)[-600:]) if detail else ""))
+
+
+def wait(pred, timeout=10.0, step=0.1):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            v = pred()
+            if v:
+                return v
+        except Exception:
+            pass
+        time.sleep(step)
+    return None
+
+
+class Home:
+    def __init__(self, name):
+        self.h = os.path.join(T, name)
+        os.makedirs(self.h, mode=0o700)
+        self.state = self.h + "/state"
+        shutil.copy(HERE + "/hook.sh", self.h + "/sign-in")
+        os.chmod(self.h + "/sign-in", 0o755)
+        self.hook_out({"cookies": []})
+
+    def hook_out(self, obj=None, raw=None, code=0):
+        with open(self.h + "/hookout", "w") as f:
+            f.write(raw if raw is not None else json.dumps(obj))
+        with open(self.h + "/hookcode", "w") as f:
+            f.write(str(code))
+
+    def launch(self, idle=30, extra=(), new=False):
+        args = ["/usr/bin/open", "-g", "-j"] + (["-n"] if new else []) + [
+            "--env", "HERDR_BROWSER_TAB_HOME=" + self.h, "--env", "HERDR_BROWSER_TAB_TEST=1",
+            "--env", "HERDR_BROWSER_TAB_IDLE=%s" % idle, "--env", "HERDR_BROWSER_TAB_WATCH_EVERY=1",
+            "--env", "HERDR_BROWSER_TAB_NATIVE_WAIT=2",
+            "--stderr", self.h + "/stderr.log"]
+        for e in extra:
+            args += ["--env", e]
+        return subprocess.run(args + [APP], capture_output=True)
+
+    def pid(self):
+        try:
+            p = int(open(self.state + "/helper.lock").read().strip())
+            os.kill(p, 0)
+            return p
+        except Exception:
+            return None
+
+    def log(self):
+        try:
+            return open(self.state + "/helper.log").read()
+        except OSError:
+            return ""
+
+    def testlog(self):
+        try:
+            return open(self.h + "/test.log").read()
+        except OSError:
+            return ""
+
+    def st(self, key):
+        try:
+            return json.load(open("%s/spaces/%s/state.json" % (self.state, key)))
+        except Exception:
+            return None
+
+    def stop(self):
+        p = self.pid()
+        if p:
+            os.kill(p, signal.SIGTERM)
+            wait(lambda: self.pid() is None, 5)
+
+
+WINDOW = {"x": -30000, "y": 100, "w": 900, "h": 700}
+PAGE = {"x": 0, "y": 60, "w": 900, "h": 640}
+
+
+class Copy:
+    def __init__(self, home, key, name=None, **kw):
+        self.home, self.key = home, key
+        self.name = name or "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(16))
+        self.n = 0
+        self.cmds = []
+        self.f = dict(v=1, key=key, shown=True, visible=True, focus=True, window=WINDOW, page=PAGE, stale=False, keys=[], cmds=[])
+        self.f.update(kw)
+        self.write()
+
+    def write(self, **kw):
+        self.f.update(kw)
+        self.f["cmds"] = self.cmds[-50:]
+        d = self.home.state + "/run/in"
+        os.makedirs(d, exist_ok=True)
+        tmp = d + "/.tmp-" + self.name
+        with open(tmp, "w") as f:
+            json.dump(self.f, f)
+        os.replace(tmp, d + "/" + self.name + ".json")
+
+    def cmd(self, t, **kw):
+        self.n += 1
+        self.cmds.append(dict(n=self.n, t=t, **kw))
+        self.write()
+
+    def st(self):
+        return self.home.st(self.key)
+
+    def shown(self):
+        s = self.st()
+        return next((t for t in s["tabs"] if t["id"] == s["shown"]), None) if s else None
+
+    def eval(self, js, timeout=10):
+        before = len((self.st() or {}).get("evals", []))
+        last = ((self.st() or {}).get("evals") or [{}])[-1].get("n", -1)
+        self.cmd("eval", js=js)
+        def got():
+            ev = (self.st() or {}).get("evals", [])
+            new = [e for e in ev if e["n"] > last] if ev else []
+            return new[-1]["r"] if new else None
+        r = wait(got, timeout)
+        return r
+
+    def nav(self, url, title=None, timeout=10):
+        # A mark on the old document tells a new load of the same page from the one already shown.
+        if title:
+            self.eval("window.navMark = 1; return 1")
+        self.cmd("nav", url=url)
+        if title:
+            return wait(lambda: (self.shown() or {}).get("title") == title and not self.shown()["loading"]
+                        and self.eval("return window.navMark === undefined") == "true", timeout)
+        return True
+
+    def close(self):
+        self.write(closed=True)
+
+
+def panel(c, want, timeout=3):
+    return wait(lambda: (c.st() or {}).get("panel") is want, timeout)
+
+
+def windows(pid):
+    out = subprocess.run([WINS, str(pid)], capture_output=True, text=True).stdout
+    return [json.loads(l) for l in out.splitlines() if l.strip()]
+
+
+def server():
+    portfile = os.path.join(T, "port")
+    p = subprocess.Popen(["/usr/bin/python3", "-I", HERE + "/server.py", portfile])
+    port = wait(lambda: open(portfile).read().strip(), 10)
+    return p, "http://127.0.0.1:%s" % port
+
+
+def safari_version():
+    out = subprocess.run(["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString",
+                          "/Applications/Safari.app/Contents/Info.plist"], capture_output=True, text=True).stdout.strip()
+    return out or "17.0"
+
+
+def main():
+    srv, base = server()
+    try:
+        run(base)
+    finally:
+        srv.terminate()
+    print("helper: %d passed, %d failed" % (passed, failed))
+    sys.exit(1 if failed else 0)
+
+
+def run(base):
+    A = Home("a")
+    # R13: two launches at once leave one helper
+    procs = [subprocess.Popen(["/usr/bin/open", "-g", "-j", "--env", "HERDR_BROWSER_TAB_HOME=" + A.h, "--env", "HERDR_BROWSER_TAB_TEST=1",
+                               "--env", "HERDR_BROWSER_TAB_IDLE=30", "--env", "HERDR_BROWSER_TAB_WATCH_EVERY=1",
+                               "--env", "HERDR_BROWSER_TAB_NATIVE_WAIT=2", APP]) for _ in range(2)]
+    for p in procs:
+        p.wait()
+    pid = wait(A.pid, 15)
+    ok(pid is not None, "R13 the helper starts")
+    time.sleep(1)
+    n = subprocess.run(["/usr/bin/pgrep", "-f", APP + "/Contents/MacOS/HerdrBrowserTab"], capture_output=True, text=True).stdout.split()
+    ok(len(n) == 1, "R13 two launches at once leave one helper", n)
+
+    # R15: folders 0700, no listening socket
+    modes = {p: stat.S_IMODE(os.lstat(A.state + p).st_mode) for p in ["", "/run", "/run/in", "/spaces"]}
+    ok(all(m == 0o700 for m in modes.values()), "R15 state folders are 0700", modes)
+
+    a = Copy(A, "spA")
+    ok(wait(lambda: a.shown() and a.shown()["url"] == "about:blank", 15), "R2 a space opens with one blank tab", a.st())
+    ok(stat.S_IMODE(os.lstat(A.state + "/spaces/spA").st_mode) == 0o700, "R15 space folder is 0700")
+    lsof = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-i"], capture_output=True, text=True).stdout
+    ok("LISTEN" not in lsof, "R15 lsof shows no listening socket", lsof)
+
+    # R11
+    a.nav(base + "/page", "Fixture page")
+    ua = a.eval("return navigator.userAgent")
+    ok(ua and ua.endswith("Version/%s Safari/605.1.15" % safari_version()), "R11 user agent looks like Safari", ua)
+
+    # R6: the panel's window bounds equal the computed rect (CG top-left = window + page)
+    ok(panel(a, True, 5), "R7 the page shows when every condition holds")
+    ws = wait(lambda: [w for w in windows(pid) if w["layer"] == 3 and w["w"] == PAGE["w"]], 5)
+    want = dict(x=WINDOW["x"] + PAGE["x"], y=WINDOW["y"] + PAGE["y"], w=PAGE["w"], h=PAGE["h"])
+    ok(ws and {k: ws[0][k] for k in "xywh"} == want, "R6 panel bounds equal the computed rect", ws)
+
+    # R6/R7: launched as the mod launches it (open -g -j, hidden), the panel is on screen; and again after a hide
+    on = lambda: [w for w in windows(pid) if w["layer"] == 3 and w["w"] == PAGE["w"] and w["on"]]
+    ok(wait(on, 3), "R6 the panel is on screen though the helper was launched hidden", windows(pid))
+    a.cmd("hideApp")
+    time.sleep(0.5)
+    ok(wait(on, 3), "R6 the panel is back on screen after the helper is hidden", windows(pid))
+
+    # R7/R14: invalid geometry keeps it hidden
+    for bad in [{"x": float("nan"), "y": 0, "w": 5, "h": 5}, {"x": 1e9, "y": 0, "w": 5, "h": 5}, {"x": 0, "y": 0, "w": -5, "h": 5}, {"x": 0, "y": 0, "w": 0, "h": 5}]:
+        a.write(page=bad)
+        ok(panel(a, False), "R14 page geometry %r keeps the page hidden" % bad)
+    a.write(page=PAGE)
+    ok(panel(a, True), "R7 valid geometry shows it again")
+    for field, val in [("shown", False), ("visible", False), ("stale", True), ("focus", False)]:
+        a.write(**{field: val})
+        ok(panel(a, False), "R7 hidden when %s is %s" % (field, val))
+        a.write(**{field: not val})
+        panel(a, True)
+
+    # R4: popups
+    a.nav(base + "/page", "Fixture page")
+    first = a.shown()["id"]
+    a.eval("document.getElementById('blank').click(); return 1")
+    ok(wait(lambda: len(a.st()["tabs"]) == 2 and a.shown()["id"] != first and a.shown()["title"] == "Second page", 10), "R4 target=_blank gives a new shown tab", a.st())
+    a.cmd("closeTab", id=a.st()["shown"])
+    ok(wait(lambda: len(a.st()["tabs"]) == 1, 5), "R4 closeTab")
+    a.eval("document.getElementById('open').click(); return 1")
+    ok(wait(lambda: len(a.st()["tabs"]) == 2 and a.shown()["id"] != first and a.shown()["title"] == "Second page", 10), "R4 window.open after a click gives a new shown tab")
+    op = a.eval("return window.opener !== null && window.opener.location.pathname")
+    ok(op == "/page", "R4 window.opener works", op)
+    a.eval("window.close(); return 1")
+    ok(wait(lambda: len(a.st()["tabs"]) == 1 and a.shown()["id"] == first, 10), "R4 the popup's window.close() closes its tab", a.st())
+    a.nav(base + "/autopopup", "Auto popup")
+    time.sleep(1.5)
+    ok(len(a.st()["tabs"]) == 1, "R4 window.open with no click opens nothing", a.st())
+    for _ in range(49):
+        a.cmd("newTab")
+    ok(wait(lambda: len(a.st()["tabs"]) == 50, 15), "R4 50 page tabs", len(a.st()["tabs"]))
+    a.cmd("newTab")
+    time.sleep(0.5)
+    ok(len(a.st()["tabs"]) == 50 and "50" in a.st()["status"], "R4 the 51st tab is refused", a.st()["status"])
+    a.cmd("showTab", id=first)
+    wait(lambda: a.st()["shown"] == first, 5)
+    a.eval("document.body.innerHTML = '<a id=b target=_blank href=/second>x</a>'; document.getElementById('b').click(); return 1")
+    time.sleep(1)
+    ok(len(a.st()["tabs"]) == 50 and "new window was not opened" in a.st()["status"], "R4 a 51st popup is refused", a.st()["status"])
+    for t in list(a.st()["tabs"]):
+        a.cmd("closeTab", id=t["id"])
+    ok(wait(lambda: len(a.st()["tabs"]) == 1 and a.shown()["url"] == "about:blank", 15), "R4 closing the last tab leaves about:blank", a.st())
+
+    # R5: address bar refusals and page navigations
+    a.nav(base + "/page", "Fixture page")
+    for t in ["javascript:alert(1)", "file:///etc/hosts", "data:text/html,x", "https://", "slack://x", " javascript:x", "-https://a"]:
+        a.cmd("nav", url=t)
+        time.sleep(0.3)
+        ok(a.shown()["url"] == base + "/page" and a.st()["status"], "R5 address %r refused, page unchanged" % t, a.st()["status"])
+    for t, scheme in [("file:///etc/hosts", "file"), ("mailto:x@example.test", "mailto"), ("slack://open", "slack")]:
+        a.eval("location.href = %s; return 1" % json.dumps(t))
+        time.sleep(1)
+        said = scheme == "file" or a.st()["status"].startswith(scheme + ":")
+        ok(said and a.shown()["url"] == base + "/page" and a.eval("return location.pathname") == "/page",
+           "R5 a page's main-frame %s: is not opened" % scheme, a.st()["status"])
+    a.nav(base + "/fileframe", "File frame")
+    time.sleep(1)
+    inner = a.eval("const w = document.querySelector('iframe').contentWindow; if (!w) return 'no frame'; try { return w.location.href } catch (e) { return 'cross:' + e.name }")
+    ok(inner in ("no frame", "about:blank"), "R5 a file: iframe is refused (no frame, or it stays about:blank)", inner)
+
+    # R8: a bound chord gives one run request; Cmd-L gives focus address; Cmd-C / Cmd-V in a field
+    a.write(keys=[{"keys": "cmd-k", "action": "my-tabs.new-tab"}])
+    a.nav(base + "/page", "Fixture page")
+    a.cmd("focusPage")
+    time.sleep(0.5)
+    a.cmd("key", chord="cmd-k")
+    ok(wait(lambda: [o for o in a.st()["out"] if o.get("run") == "my-tabs.new-tab"], 5), "R8 a bound chord is taken: a run request", a.st()["out"])
+    time.sleep(0.5)
+    ok(len([o for o in a.st()["out"] if o.get("run")]) == 1, "R8 exactly one run request", a.st()["out"])
+    a.cmd("focusPage")
+    time.sleep(0.5)
+    a.cmd("key", chord="cmd-l")
+    ok(wait(lambda: [o for o in a.st()["out"] if o.get("focus") == "address"], 5), "R8 Cmd-L asks the mod to focus the address field")
+    a.eval("const f = document.getElementById('f'); f.value = 'x'; f.focus(); f.select(); return 1")
+    for ch, sel in [("cmd-c", "copy:"), ("cmd-v", "paste:"), ("cmd-a", "selectAll:")]:
+        a.cmd("key", chord=ch)
+        ok(wait(lambda: "edit:" + sel in A.testlog(), 3), "R8 %s goes to the page as %s" % (ch, sel))
+    ok(not [o for o in a.st()["out"] if o.get("run") and o["n"] > 1], "R8 edit keys are not handed to Herdr", a.st()["out"])
+
+    # R9: dialogs, file chooser, download, refused permissions
+    r = a.eval("alert('x'); return confirm('y') + ':' + prompt('z')")
+    ok(r == "true:answer" and all("sheet:" + k in A.testlog() for k in ["alert", "confirm", "prompt"]),
+       "R9 alert, confirm and prompt are answered in a sheet on the panel", (r, A.testlog()))
+    # A dialog while its page is hidden waits for the page, then shows as a sheet; the helper keeps working meanwhile.
+    a.write(shown=False)
+    ok(panel(a, False), "R9 the page is hidden")
+    a.eval("setTimeout(() => { window.answer = confirm('held') }, 0); return 1")
+    time.sleep(1.5)
+    ok("held:confirm" in A.testlog() and A.testlog().count("sheet:confirm") == 1,
+       "R9 a dialog from a hidden page waits: no window comes up", A.testlog())
+    busy = Copy(A, "spBusy")
+    ok(wait(lambda: busy.shown(), 15), "R9 the helper keeps working while a dialog waits", busy.st())
+    busy.close()
+    a.write(shown=True)
+    ok(wait(lambda: A.testlog().count("sheet:confirm") == 2, 5), "R9 the waiting dialog shows as a sheet once its page is shown", A.testlog())
+    ok(a.eval("return String(window.answer)") == "true", "R9 the waiting dialog's answer reaches the page")
+    a.eval("document.getElementById('file').click(); return 1")
+    ok(wait(lambda: "open-panel:cancel" in A.testlog(), 5), "R9 a file chooser, cancelled")
+    open(A.h + "/pick", "w").write("picked\n")
+    a.eval("window.got = new Promise(r => document.getElementById('file').onchange = () => r(document.getElementById('file').files[0].name)); document.getElementById('file').click(); return 1")
+    name = a.eval("return await window.got")
+    ok(name == "pick" and "open-panel:pick" in A.testlog(), "R9 a file chooser, picked", name)
+    a.nav(base + "/download")
+    ok(wait(lambda: "save-panel" in A.testlog() and os.listdir(A.h + "/downloads"), 10), "R9 a download asks where to save it")
+    ok(wait(lambda: all(not n.startswith(".") and "evil" not in n for n in os.listdir(A.h + "/downloads")), 2),
+       "R9 no path from the page's file name", os.listdir(A.h + "/downloads") if os.path.isdir(A.h + "/downloads") else "")
+    a.nav(base + "/page", "Fixture page")
+    cam = a.eval("try { await navigator.mediaDevices.getUserMedia({video: true}); return 'granted' } catch (e) { return e.name }")
+    ok(cam not in (None, "granted"), "R9 camera is refused", cam)
+    geo = a.eval("return await new Promise(r => navigator.geolocation.getCurrentPosition(() => r('granted'), e => r('denied ' + e.code)))", 15)
+    ok(geo and geo.startswith("denied"), "R9 geolocation is refused", geo)
+    a.cmd("nav", url=base + "/basic")
+    ok(wait(lambda: "Open in Chrome" in a.st()["status"], 10), "R9 Basic auth is refused", a.st()["status"])
+
+    # R2 + R10 sign-in hook: cookies set before the first load, hostile entries skipped, a watched file re-runs it
+    watchf = A.h + "/watched"
+    open(watchf, "w").write("1")
+    cookies = [
+        {"name": 7, "value": "FIXVAL1", "domain": "127.0.0.1"}, {"name": "", "value": "FIXVAL2", "domain": "127.0.0.1"},
+        {"name": "a=b", "value": "FIXVAL3", "domain": "127.0.0.1"}, {"name": "a;b", "value": "FIXVAL4", "domain": "127.0.0.1"},
+        {"name": "a b", "value": "FIXVAL5", "domain": "127.0.0.1"}, {"name": "a\nb", "value": "FIXVAL6", "domain": "127.0.0.1"},
+        {"name": "v1", "value": "FIX;VAL7", "domain": "127.0.0.1"}, {"name": "v2", "value": "FIX\rVAL8", "domain": "127.0.0.1"},
+        {"name": "d", "value": "FIXVAL9", "domain": ""}, {"name": "e1", "value": "FIXVALA", "domain": "127.0.0.1", "expires": "soon"},
+        {"name": "good1", "value": "FIXVALGOOD", "domain": "127.0.0.1"},
+        {"name": "good2", "value": "FIXVALGOOD", "domain": "127.0.0.1", "expires": time.time() + 86400},
+    ]
+    body = json.dumps({"cookies": cookies, "watch": ["rel/path", "", 7, watchf]})
+    body = body.replace('"soon"}', '"soon"}, {"name": "e2", "value": "FIXVALB", "domain": "127.0.0.1", "expires": 1e309}')
+    A.hook_out(raw=body)
+    h1 = Copy(A, "spHook1")
+    h2 = Copy(A, "spHook2")
+    for c in (h1, h2):
+        wait(lambda: c.shown(), 15)
+        c.nav(base + "/page", "Fixture page")
+    got = h1.eval("return document.cookie")
+    ok(got and sorted(x.split("=")[0].strip() for x in got.split(";")) == ["good1", "good2"], "R10 hostile cookies skipped, valid ones set", got)
+    many = [{"name": "m%d" % i, "value": "FIXVALM", "domain": "127.0.0.1"} for i in range(501)]
+    A.hook_out({"cookies": many})
+    h3 = Copy(A, "spHook3")
+    wait(lambda: h3.shown(), 15)
+    h3.nav(base + "/page", "Fixture page")
+    cnt = h3.eval("return document.cookie.split(';').filter(x => x.trim().startsWith('m')).length")
+    ok(cnt == "500", "R10 501 cookies: 500 used", cnt)
+    A.hook_out({"cookies": [{"name": "fresh", "value": "FIXVALNEW", "domain": "127.0.0.1"}], "watch": [watchf]})
+    time.sleep(1.1)
+    open(watchf, "w").write("22")
+    for c, label in [(h1, "spHook1"), (h2, "spHook2")]:
+        v = wait(lambda: "fresh=" in (c.eval("return document.cookie") or ""), 8)
+        ok(v, "R10 a rewritten watched file sets the new cookie in open space %s" % label)
+    ok("good1=" in (h1.eval("return document.cookie") or ""), "R10 cookies already in the store stay")
+    arg = open(A.h + "/hookargs").read().splitlines()
+    ok(A.state + "/spaces/spHook1" in arg, "R10 the hook gets the space folder, absolute", arg[:3])
+
+    # R10 hook failures: each fresh space shows "Sign-in hook failed"; missing gives no message
+    for i, (label, setup) in enumerate([
+        ("bad JSON", lambda: A.hook_out(raw="{not json")), ("a non-object", lambda: A.hook_out(raw="[1, 2]")),
+        ("exit 1", lambda: A.hook_out({"cookies": []}, code=1)),
+        ("over 1 MiB", lambda: open(A.h + "/hookbig", "w").close()),
+        ("not executable", lambda: os.chmod(A.h + "/sign-in", 0o644))]):
+        setup()
+        c = Copy(A, "spFail%d" % i)
+        ok(wait(lambda: c.st() and "Sign-in hook failed" in c.st()["status"] and c.shown(), 15), "R10 a hook with %s: Sign-in hook failed, plain browser" % label, c.st())
+        for f in ["hookbig"]:
+            if os.path.exists(A.h + "/" + f):
+                os.unlink(A.h + "/" + f)
+        os.chmod(A.h + "/sign-in", 0o755)
+        A.hook_out({"cookies": []})
+    open(A.h + "/hookhang", "w").close()
+    t0 = time.time()
+    c = Copy(A, "spHang")
+    done = wait(lambda: c.st() and "Sign-in hook failed" in c.st()["status"], 20)
+    took = time.time() - t0
+    ok(done and 9 <= took <= 14, "R10 a 20 s hang is killed at 10 s (%.1f s)" % took)
+    time.sleep(0.5)
+    left = subprocess.run(["/usr/bin/pgrep", "-f", "sleep 20.0271"], capture_output=True, text=True).stdout.split()
+    ok(not left, "R10 the hung hook's child is killed with it", left)
+    os.unlink(A.h + "/hookhang")
+    os.rename(A.h + "/sign-in", A.h + "/sign-in.off")
+    c = Copy(A, "spNoHook")
+    ok(wait(lambda: c.shown(), 15) and c.st()["status"] == "", "R10 a missing hook: no message", c.st())
+    os.rename(A.h + "/sign-in.off", A.h + "/sign-in")
+    err = open(A.h + "/stderr.log").read() if os.path.exists(A.h + "/stderr.log") else ""
+    seen = A.log() + err + "".join(json.dumps([(A.st(k) or {}).get("status"), (A.st(k) or {}).get("tabs")]) for k in os.listdir(A.state + "/spaces"))
+    ok("FIXVAL" not in seen and "good1" not in seen, "R10 no cookie name or value in the log, status or stderr")
+
+    # R14: hostile input files are ignored
+    d = A.state + "/run/in"
+    valid = json.dumps(dict(v=1, key="spX", shown=True, visible=True, focus=True, window=WINDOW, page=PAGE, keys=[], cmds=[]))
+    for nm in [".x.json", "ABCDEFGHIJKLMNOP.json", "abc.json", "abcdefghij0123456.json"]:
+        open(os.path.join(d, nm), "w").write(valid.replace("spX", "spBadName" + str(len(nm))))
+    os.makedirs(T + "/elsewhere", exist_ok=True)
+    open(T + "/elsewhere/x.json", "w").write(valid.replace("spX", "spSymlink"))
+    os.symlink(T + "/elsewhere/x.json", d + "/symlinkxxxxxxxxx.json")
+    os.mkfifo(d + "/fifoxxxxxxxxxxxx.json")
+    open(d + "/bigxxxxxxxxxxxxx.json", "w").write(valid.replace("spX", "spBig")[:-1] + ', "pad": "' + "x" * (300 * 1024) + '"}')
+    open(d + "/badkeyxxxxxxxxxx.json", "w").write(valid.replace("spX", "../x"))
+    time.sleep(2.5)
+    sp = os.listdir(A.state + "/spaces")
+    ok(not [s for s in sp if s.startswith(("spBadName", "spSymlink", "spBig"))] and ".." not in sp and "x" not in sp,
+       "R14 bad names, a symlink, a FIFO, a 300 KiB file and a bad key are ignored", sp)
+    ok(A.pid() == pid, "R14 the FIFO did not hang the helper")
+    # R3: refused keys write nothing
+    for k in ["", ".", "..", "a/../b", "/abs", "-x", "--help", "a b", "@x", "x@", "a@b@c", "sp1;rm", "a" * 65]:
+        Copy(A, k)
+    time.sleep(2)
+    ok(sorted(os.listdir(A.state + "/spaces")) == sorted(sp), "R3 hostile keys write nothing", os.listdir(A.state + "/spaces"))
+    # R15: a space folder that is a symlink is refused
+    os.makedirs(T + "/elsewhere-space")
+    os.symlink(T + "/elsewhere-space", A.state + "/spaces/spLinked")
+    Copy(A, "spLinked")
+    time.sleep(2)
+    ok(not os.listdir(T + "/elsewhere-space") and "space spLinked: folder refused" in A.log(),
+       "R15 a symlinked space folder is refused", os.listdir(T + "/elsewhere-space"))
+    # R14: an input file older than the idle limit is deleted; a fresh one stays
+    oldf = d + "/oldxxxxxxxxxxxxx.json"
+    open(oldf, "w").write(valid.replace("spX", "spOld"))
+    os.utime(oldf, (time.time() - 120, time.time() - 120))
+    a.write()
+    ok(wait(lambda: not os.path.exists(oldf), 5), "R14 an input file older than the idle limit is deleted")
+    ok(os.path.exists(d + "/" + a.name + ".json"), "R14 a fresh input file stays")
+    # R14: commands sent while a space is starting are applied once it is ready
+    open(A.h + "/hookslow", "w").close()
+    sl = Copy(A, "spSlow")
+    ok(wait(lambda: (sl.st() or {}).get("status") == "Starting…", 10), "R14 a space with a slow hook is starting", sl.st())
+    sl.cmd("newTab")
+    sl.cmd("nav", url=base + "/second")
+    os.unlink(A.h + "/hookslow")
+    ok(wait(lambda: len(sl.st()["tabs"]) == 2 and (sl.shown() or {}).get("title") == "Second page", 15),
+       "R14 commands sent while a space starts are applied once it is ready", sl.st())
+    # commands present on first sight are not replayed
+    fs = Copy(A, "spReplay")
+    wait(lambda: fs.shown(), 15)
+    time.sleep(0.5)
+    n0 = len(fs.st()["tabs"])
+    late = Copy(A, "spReplay")
+    late.cmds = [dict(n=1, t="newTab"), dict(n=2, t="newTab")]
+    late.n = 2
+    late.write()
+    time.sleep(1.5)
+    ok(len(fs.st()["tabs"]) == n0, "R14 commands present on first sight are not replayed", fs.st()["tabs"])
+    late.cmd("newTab")
+    ok(wait(lambda: len(fs.st()["tabs"]) == n0 + 1, 5), "R14 a later command is applied")
+
+    hosts_running, ext_hook = extensions(A, base)
+
+    # R2: cookies and tabs survive a helper restart; spaces never share a store
+    a.nav(base + "/setcookie?name=onlyA", "Cookie set")
+    a.cmd("newTab")
+    wait(lambda: len(a.st()["tabs"]) == 2, 5)
+    a.nav(base + "/second", "Second page")
+    b = Copy(A, "spB")
+    wait(lambda: b.shown(), 15)
+    b.nav(base + "/page", "Fixture page")
+    ok("onlyA" not in (b.eval("return document.cookie") or ""), "R2 space B does not see space A's cookie")
+    tabs_before = [t["url"] for t in a.st()["tabs"]]
+    time.sleep(1.5)
+    A.stop()
+    ok(A.pid() is None, "R2 the helper stopped")
+    ok(wait(lambda: hosts_running() == 0, 5), "R20 the helper's quit kills a host still connected", hosts_running())
+    A.launch(idle=4)
+    pid = wait(A.pid, 15)
+    a = Copy(A, "spA")
+    b = Copy(A, "spB")
+    ok(wait(lambda: a.st() and [t["url"] for t in a.st()["tabs"]] == tabs_before, 15), "R2 page tabs come back after a restart", (tabs_before, a.st()))
+    a.cmd("showTab", id=a.st()["tabs"][0]["id"])
+    time.sleep(0.5)
+    a.nav(base + "/page", "Fixture page")
+    ok("onlyA=1" in (a.eval("return document.cookie") or ""), "R2 a cookie set in space A is there after a restart")
+    wait(lambda: b.shown(), 15)
+    b.nav(base + "/page", "Fixture page")
+    ok("onlyA" not in (b.eval("return document.cookie") or ""), "R2 and not in space B after a restart")
+
+    # R13: idle quit (short test value) after the last heartbeat
+    a.close(); b.close()
+    t0 = time.time()
+    gone = wait(lambda: A.pid() is None, 15)
+    ok(gone and time.time() - t0 < 10, "R13 the helper quits after the last heartbeat (idle %.1f s)" % (time.time() - t0))
+
+    # R20.6: closing a space kills its hosts; R20.4: a first hook run that fails, then a good one
+    A.launch(idle=4)
+    wait(A.pid, 15)
+    a = Copy(A, "spA")
+    A.hook_out(ext_hook)
+    e3 = Copy(A, "spExt3")
+    ok(wait(lambda: (a.write(), e3.write(), e3.shown())[2], 20), "R20 a space with an extension opens after a restart")
+    e3.nav(base + "/page", "Fixture page")
+    wait(lambda: e3.eval("return document.documentElement.dataset.extRuns || ''") == "1", 5)
+    ext(e3, "hold", host="fixture_host", n=1, msg={"mode": "silent"})
+    ok(wait(lambda: (a.write(), hosts_running() == 1)[1], 5), "R20.6 a host held by a space runs", hosts_running())
+    e3.close()
+    ok(wait(lambda: (a.write(), "space spExt3: closed" in A.log() and hosts_running() == 0)[1], 15) and A.pid(),
+       "R20.6 closing a space kills its hosts, the helper runs on", (hosts_running(), A.log()[-300:]))
+    A.hook_out(raw="", code=1)
+    e4 = Copy(A, "spExt4")
+    ok(wait(lambda: (a.write(), e4.write(), "Sign-in hook failed" in ((e4.st() or {}).get("status") or ""))[2], 20),
+       "R20.4 a space whose first hook run fails opens", e4.st())
+    A.hook_out(ext_hook)
+    open(ext_hook["watch"][0], "a").write("2")
+    ok(wait(lambda: (a.write(), e4.write(), "space spExt4: extension 1 loaded" in A.log())[2], 15),
+       "R20.4 the space's first good hook run loads its extensions", A.log()[-400:])
+    e4.cmd("newTab")
+    wait(lambda: (e4.st() or {}).get("tabs") and len(e4.st()["tabs"]) == 2, 5)
+    e4.nav(base + "/page", "Fixture page")
+    runs = wait(lambda: e4.eval("return document.documentElement.dataset.extRuns || ''") or None, 5)
+    ok(runs == "1", "R20.4 its content script runs in a page opened after", runs)
+    e4.close()
+    a.close()
+    ok(wait(lambda: A.pid() is None, 15), "R13 the helper quits after its last spaces close")
+
+    # R13: Herdr's termination notice
+    fake_id = os.environ["FAKE_ID"]
+    A.launch(idle=60, extra=["HERDR_BROWSER_TAB_HERDR_ID=" + fake_id])
+    pid = wait(A.pid, 15)
+    a = Copy(A, "spA")
+    subprocess.run(["/usr/bin/open", "-g", "-j", FAKE])
+    fpid = wait(lambda: subprocess.run(["/usr/bin/pgrep", "-f", FAKE + "/Contents/MacOS/"], capture_output=True, text=True).stdout.split(), 10)
+    ok(fpid, "fake Herdr started")
+    time.sleep(2.5)  # the helper looks for Herdr once a second; it watches only an app it has seen
+    if fpid:
+        os.kill(int(fpid[0]), signal.SIGTERM)
+    ok(wait(lambda: A.pid() is None, 10), "R13 the helper quits when Herdr quits")
+
+    # R20.6: the app's own terminate (its Quit item, an AppleEvent quit) ends the hosts, through quit() once
+    A.launch(idle=60)
+    wait(A.pid, 15)
+    A.hook_out(ext_hook)
+    e5 = Copy(A, "spExt5")
+    ok(wait(lambda: e5.shown(), 20), "R20 a space with an extension opens again")
+    e5.nav(base + "/page", "Fixture page")
+    wait(lambda: e5.eval("return document.documentElement.dataset.extRuns || ''") == "1", 5)
+    ext(e5, "hold", host="fixture_host", n=1, msg={"mode": "silent"})
+    ok(wait(lambda: hosts_running() == 1, 5), "R20.6 a held host runs before terminate", hosts_running())
+    quits = A.log().count(" quit\n")
+    e5.cmd("terminate")
+    ok(wait(lambda: A.pid() is None, 10), "R20.6 terminate ends the helper")
+    ok(wait(lambda: hosts_running() == 0, 5), "R20.6 terminate kills a host still connected", hosts_running())
+    ok(A.log().count(" quit\n") == quits + 1, "R20.6 terminate runs quit once", A.log()[-300:])
+
+    # R15: a state folder that is a symlink is refused
+    S = Home("s")
+    os.makedirs(T + "/real-state")
+    os.symlink(T + "/real-state", S.state)
+    S.launch()
+    time.sleep(3)
+    ok(not os.listdir(T + "/real-state"), "R15 a symlinked state folder is refused", os.listdir(T + "/real-state"))
+
+
+def ext(c, op, timeout=10, **kw):
+    """Runs one fixture-extension command through the page's content script; returns its answer (a dict) or None."""
+    ext.n = getattr(ext, "n", 0) + 1
+    n = ext.n
+    cmd = dict(id=n, op=op, **kw)
+    c.eval("document.documentElement.dataset.cmd = %s; return 1" % json.dumps(json.dumps(cmd)))
+
+    def got():
+        v = c.eval("return String(document.documentElement.getAttribute('data-res-%d'))" % n, 3)
+        return v if v not in (None, "null") else None
+    r = wait(got, timeout)
+    try:
+        return json.loads(r) if r else None
+    except ValueError:
+        return {"raw": r}
+
+
+def extensions(A, base):
+    """R20: extensions and native hosts named by the hook. Returns a function counting running fixture hosts."""
+    X = os.path.join(T, "x")
+    os.makedirs(X + "/hosts")
+    os.makedirs(X + "/real")
+    os.chmod(X, 0o755)
+
+    def copy_ext(dst, mode=0o755):
+        shutil.copytree(HERE + "/ext", dst)
+        os.chmod(dst, mode)
+        for f in os.listdir(dst):
+            os.chmod(os.path.join(dst, f), 0o644)
+
+    copy_ext(X + "/ext")
+    copy_ext(X + "/ext-gw", 0o775)
+    os.symlink(X + "/ext", X + "/ext-link")
+    copy_ext(X + "/real/ext")
+    os.symlink(X + "/real", X + "/linkparent")
+    copy_ext(X + "/ext-unnamed")
+    open(X + "/ext-file", "w").write("x")
+    copy_ext(X + "/ext-gwman")
+    os.chmod(X + "/ext-gwman/manifest.json", 0o664)
+    copy_ext(X + "/ext-acl")
+    subprocess.run(["/bin/chmod", "+a", "everyone allow write", X + "/ext-acl/content.js"], check=True)
+    copy_ext(X + "/ext-inlink")
+    os.symlink(X + "/ext/content.js", X + "/ext-inlink/extra.js")
+    host = X + "/hosts/host"
+    shutil.copy(HERE + "/native-host.py", host)
+    os.chmod(host, 0o755)
+    for name, mode in [("host-gw", 0o775), ("host-noexec", 0o644)]:
+        shutil.copy(HERE + "/native-host.py", X + "/hosts/" + name)
+        os.chmod(X + "/hosts/" + name, mode)
+    os.symlink(host, X + "/hosts/host-link")
+    os.makedirs(X + "/hosts-ow")
+    os.chmod(X + "/hosts-ow", 0o757)
+    shutil.copy(HERE + "/native-host.py", X + "/hosts-ow/host")
+    os.chmod(X + "/hosts-ow/host", 0o755)
+    os.makedirs(X + "/hosts/progdir")
+
+    def manifest(name, path=host, typ="stdio", file=None, mode=0o644, pad=0):
+        f = file or "%s/hosts/%s.json" % (X, name)
+        m = {"name": name, "description": "fixture", "path": path, "type": typ, "allowed_origins": ["chrome-extension://none/"]}
+        if pad:
+            m["pad"] = "x" * pad
+        open(f, "w").write(json.dumps(m))
+        os.chmod(f, mode)
+        return f
+
+    man = {"fixture_host": manifest("fixture_host")}
+    manifest("h_link", file=X + "/hosts/h_link_real.json")
+    os.symlink(X + "/hosts/h_link_real.json", X + "/hosts/h_link.json")
+    man["h_link"] = X + "/hosts/h_link.json"
+    man["h_gw"] = manifest("h_gw", mode=0o664)
+    os.makedirs(X + "/hosts/h_dir.json")
+    man["h_dir"] = X + "/hosts/h_dir.json"
+    os.mkfifo(X + "/hosts/h_fifo.json")
+    man["h_fifo"] = X + "/hosts/h_fifo.json"
+    man["h_big"] = manifest("h_big", pad=70000)
+    open(X + "/hosts/h_notjson.json", "w").write("{not json")
+    man["h_notjson"] = X + "/hosts/h_notjson.json"
+    man["h_name"] = manifest("other", file=X + "/hosts/h_name.json")
+    man2 = {"fixture_host": man["fixture_host"],
+            "h_type": manifest("h_type", typ="socket"), "h_rel": manifest("h_rel", path="hosts/host"),
+            "h_prog_link": manifest("h_prog_link", path=X + "/hosts/host-link"),
+            "h_prog_gw": manifest("h_prog_gw", path=X + "/hosts/host-gw"),
+            "h_prog_noexec": manifest("h_prog_noexec", path=X + "/hosts/host-noexec"),
+            "h_prog_dir": manifest("h_prog_dir", path=X + "/hosts/progdir"),
+            "h_prog_parent": manifest("h_prog_parent", path=X + "/hosts-ow/host")}
+    nlog = A.h + "/native.log"
+
+    def starts():
+        try:
+            return open(nlog).read().count("start ")
+        except OSError:
+            return 0
+
+    def running():
+        return len(subprocess.run(["/usr/bin/pgrep", "-f", host + " "], capture_output=True, text=True).stdout.split())
+
+    exts = [X + "/ext-link", X + "/linkparent/ext", X + "/ext-gw", X + "/ext-file", X + "/ext",
+            X + "/ext-gwman", X + "/ext-acl", X + "/ext-inlink"]
+    A.hook_out({"cookies": [], "extensions": exts, "nativeHosts": man})
+    e1 = Copy(A, "spExt1")
+    ok(wait(lambda: e1.shown(), 20), "R20 a space with extensions opens", e1.st())
+    e1.nav(base + "/page", "Fixture page")
+    runs = wait(lambda: e1.eval("return document.documentElement.dataset.extRuns || ''") or None, 5)
+    ok(runs == "1", "R20.4 the named extension's content script runs, once", runs)
+    lg = A.log()
+    for i, why in [(1, "not its real path"), (2, "not its real path"), (3, "owner or mode"), (4, "not a folder"),
+                   (6, "a file inside: owner or mode"), (7, "a file inside: ACL allows writing"), (8, "a file inside: not a file")]:
+        ok("space spExt1: extension %d refused: %s" % (i, why) in lg, "R20.2 extension %d (%s) refused: %s" % (i, exts[i - 1][len(X):], why))
+    ok("space spExt1: extension 5 loaded" in lg and "ext-unnamed" not in lg, "R20.4 only the trusted named extension loads", lg[-800:])
+
+    r = ext(e1, "send", host="fixture_host", msg={"mode": "echo", "marker": "SECRETMSG"})
+    ok(r and r.get("ok", {}).get("echo", {}).get("marker") == "SECRETMSG", "R20.6 sendNativeMessage reaches the host and gets its reply", r)
+    origin = (r or {}).get("ok", {}).get("origin") or ""
+    ok(origin.endswith("/") and "://" in origin, "R20.6 the host gets the extension's base URL as its argument", origin)
+    r = ext(e1, "connect", host="fixture_host", msg={"mode": "echo", "marker": "SECRETMSG"})
+    ok(r and r.get("ok", {}).get("echo", {}).get("marker") == "SECRETMSG", "R20.6 connectNative reaches the host and gets its reply", r)
+    ok(wait(lambda: running() == 0, 5), "R20.6 hosts are killed after the reply and after the port disconnects", running())
+
+    r = ext(e1, "tabs")
+    st = e1.st()
+    tabs = (r or {}).get("ok") or []
+    active = [t for t in tabs if t.get("active")]
+    ok(len(tabs) == len(st["tabs"]) and len(active) == 1 and active[0]["url"] == e1.shown()["url"],
+       "R20.5 tabs.query sees the space's tabs, the shown one active", (r, st["tabs"]))
+
+    for mode, kind in [("oversize", "oversize"), ("huge", "oversize"), ("truncated", "truncated"),
+                       ("truncheader", "truncated"), ("notjson", "notJSON"), ("zero", "notJSON")]:
+        before = A.log().count("bad frame (%s)" % kind)
+        r = ext(e1, "send", host="fixture_host", msg={"mode": mode})
+        ok(r and "error" in r and "ok" not in r, "R20.6 a %s frame: sendNativeMessage gets an error" % mode, r)
+        ok(wait(lambda: A.log().count("bad frame (%s)" % kind) > before, 3), "R20.6 a %s frame is logged as %s" % (mode, kind))
+        ok(wait(lambda: running() == 0, 5), "R20.6 the host that sent a %s frame is killed" % mode, running())
+    r = ext(e1, "send", host="fixture_host", msg={"mode": "goodbad", "marker": 7})
+    ok(r and (r.get("ok") or {}).get("echo", {}).get("marker") == 7, "R20.6 a reply then a bad frame in one write: the reply arrives", r)
+    ok(wait(lambda: running() == 0, 5), "R20.6 the host that sent the bad frame after its reply is killed", running())
+    r = ext(e1, "connect", host="fixture_host", msg={"mode": "notjson"})
+    ok(r and r.get("disconnected"), "R20.6 a bad frame on a port disconnects it", r)
+    r = ext(e1, "send", host="fixture_host", msg={"mode": "exit"})
+    ok(r and "error" in r, "R20.6 a host that ends without answering: an error", r)
+    t0 = time.time()
+    r = ext(e1, "send", host="fixture_host", msg={"mode": "silent"})
+    took = time.time() - t0
+    ok(r and "error" in r and 1.5 <= took <= 6, "R20.6 a host that never answers: an error after the limit (%.1f s)" % took, r)
+    ok(wait(lambda: running() == 0, 5), "R20.6 the silent host is killed", running())
+    r = ext(e1, "send", host="fixture_host", msg={"mode": "echo"})
+    ok(r and r.get("ok", {}).get("echo"), "R20.6 the next call works after the bad ones", r)
+    ok(A.pid() is not None, "R20.6 the helper is still running")
+
+    n0 = starts()
+    r = ext(e1, "send", host="unnamed_host", msg={"mode": "echo"})
+    ok(r and "error" in r and starts() == n0, "R20.6 a host the hook did not name: an error, nothing started", r)
+    r = ext(e1, "connect", host="unnamed_host", msg={"mode": "echo"})
+    ok(r and r.get("disconnected") and starts() == n0, "R20.6 connectNative to an unnamed host: disconnected, nothing started", r)
+    for name, why in [("h_link", "manifest not its real path"), ("h_gw", "manifest owner or mode"), ("h_dir", "manifest not a file"),
+                      ("h_fifo", "manifest not a file"), ("h_big", "manifest not a valid manifest"),
+                      ("h_notjson", "manifest not a valid manifest"), ("h_name", "manifest not a valid manifest")]:
+        r = ext(e1, "send", host=name, msg={"mode": "echo"})
+        ok(r and "error" in r and starts() == n0 and ("native host %s refused: %s" % (name, why)) in A.log(),
+           "R20.3 host %s refused (%s), nothing started" % (name, why), (r, A.log()[-300:]))
+
+    r = ext(e1, "hold", host="fixture_host", n=17, msg={"mode": "silent"}, timeout=15)
+    ok(r and r.get("ok") == 1, "R20.6 17 ports at once: the 17th is refused", r)
+    ok(wait(lambda: running() == 16, 5), "R20.6 16 hosts run", running())
+    ext(e1, "release")
+    ok(wait(lambda: running() == 0, 5), "R20.6 disconnecting the ports kills their hosts", running())
+    ext(e1, "hold", host="fixture_host", n=1, msg={"mode": "silent"})
+    hp = wait(lambda: subprocess.run(["/usr/bin/pgrep", "-f", host + " "], capture_output=True, text=True).stdout.split(), 5)
+    if hp:
+        os.kill(int(hp[0]), signal.SIGTERM)
+    ok(hp and wait(lambda: running() == 0, 5), "R20.6 a host ends on a plain SIGTERM", running())
+    ext(e1, "release")
+    ext(e1, "hold", host="fixture_host", n=1, msg={"mode": "noread"})
+    ok(wait(lambda: running() == 1, 5), "R20.6 a host that stops reading runs")
+    r = ext(e1, "post", size=4 << 20)
+    t0 = time.time()
+    r2 = ext(e1, "tabs")
+    ok(r and r2 and r2.get("ok") and time.time() - t0 < 5, "R20.6 a 4 MiB message to a host that does not read: the helper stays responsive", (r, r2))
+    ext(e1, "release")
+    ok(wait(lambda: running() == 0, 5), "R20.6 its host is killed on disconnect", running())
+
+    n_tabs = len(e1.st()["tabs"])
+    r = ext(e1, "create", url=base + "/second")
+    ok(wait(lambda: len(e1.st()["tabs"]) == n_tabs + 1 and e1.shown()["url"] == base + "/second", 5),
+       "R20.5 tabs.create opens a page tab in the space", (r, e1.st()["tabs"]))
+    e1.nav(base + "/page", "Fixture page")
+    n_tabs = len(e1.st()["tabs"])
+    r = ext(e1, "create", url="file:///etc/hosts")
+    time.sleep(0.5)
+    ok(r and "error" in r and len(e1.st()["tabs"]) == n_tabs, "R20.5 tabs.create with a file: URL is refused", r)
+    r = ext(e1, "update", url="file:///etc/hosts")
+    time.sleep(0.5)
+    ok(r and "error" in r and e1.shown()["url"] == base + "/page", "R20.5 tabs.update to a file: URL is refused", r)
+    r = ext(e1, "update", url=base + "/second")
+    ok(wait(lambda: e1.shown()["url"] == base + "/second", 5), "R20.5 tabs.update to an http URL loads it", r)
+    e1.nav(base + "/page", "Fixture page")
+
+    A.hook_out({"cookies": [], "extensions": [X + "/ext"], "nativeHosts": man2})
+    e2 = Copy(A, "spExt2")
+    ok(wait(lambda: e2.shown(), 20), "R20 a second extension space opens", e2.st())
+    e2.nav(base + "/page", "Fixture page")
+    wait(lambda: e2.eval("return document.documentElement.dataset.extRuns || ''") == "1", 5)
+    n0 = starts()
+    for name, why in [("h_type", "manifest not a valid manifest"), ("h_rel", "manifest not a valid manifest"),
+                      ("h_prog_link", "program not its real path"), ("h_prog_gw", "program owner or mode"),
+                      ("h_prog_noexec", "program not executable"), ("h_prog_dir", "program not a file"),
+                      ("h_prog_parent", "program parent owner or mode")]:
+        r = ext(e2, "send", host=name, msg={"mode": "echo"})
+        ok(r and "error" in r and starts() == n0 and ("native host %s refused: %s" % (name, why)) in A.log(),
+           "R20.3 host %s refused (%s), nothing started" % (name, why), (r, A.log()[-300:]))
+    r = ext(e2, "send", host="fixture_host", msg={"mode": "echo"})
+    ok(r and r.get("ok", {}).get("echo"), "R20.6 the second space's named host works", r)
+    e2.close()
+
+    ok("SECRETMSG" not in A.log(), "R20.6 no message contents in the log")
+    A.hook_out({"cookies": []})
+    ext(e1, "hold", host="fixture_host", n=1, msg={"mode": "silent"})
+    ok(wait(lambda: running() == 1, 5), "R20.6 a held host runs until the helper quits")
+    e1.close()
+    W = X + "/watched"
+    open(W, "w").write("1")
+    good = {"cookies": [], "extensions": [X + "/ext"], "nativeHosts": {"fixture_host": man["fixture_host"]}, "watch": [W]}
+    return running, good
+
+
+if __name__ == "__main__":
+    main()
