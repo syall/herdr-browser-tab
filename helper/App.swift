@@ -119,6 +119,7 @@ enum Hook {
     if c.secure { p[.secure] = "TRUE" }
     if c.httpOnly { p[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
     if let e = c.expires { p[.expires] = Date(timeIntervalSince1970: e) }
+    if let s = c.sameSite { p[.sameSitePolicy] = (s == "strict" ? HTTPCookieStringPolicy.sameSiteStrict : .sameSiteLax).rawValue }
     return HTTPCookie(properties: p)
   }
 }
@@ -339,6 +340,12 @@ final class Tab: NSObject {
   let view: WKWebView
   var observations: [NSKeyValueObservation] = []
   var crashes: [Double] = []
+  /// What tabs.json keeps: the last page committed by a navigation that was not a form POST, with its own
+  /// same-document URL changes.
+  var page: URL?
+  /// The method of the latest main-frame navigation allowed, and whether the committed document came from a POST.
+  var method: String?
+  var posted = false
   weak var space: Space?
   init(id: String, view: WKWebView, space: Space) { self.id = id; self.view = view; self.space = space }
 }
@@ -400,13 +407,14 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
   var asksRefused = false
   var saved: [String] = []
   var savedShown = 0
+  var closed = false
   weak var app: Helper?
 
-  init(key: String, folder: String, app: Helper) {
+  init(key: String, folder: String, store: WKWebsiteDataStore, app: Helper) {
     self.key = key
     self.folder = folder
+    self.store = store
     self.app = app
-    store = WKWebsiteDataStore(forIdentifier: Core.storeUUID(key: key, salt: Env.salt))
     super.init()
     restore()
   }
@@ -450,19 +458,21 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
 
   func save() {
     guard ready else { return }
-    let urls = tabs.map { $0.view.url?.absoluteString ?? "about:blank" }.filter { Core.mainFrameAllowed(URL(string: $0)) }
+    let urls = tabs.map { $0.page?.absoluteString ?? "about:blank" }.filter { Core.mainFrameAllowed(URL(string: $0)) }
     let idx = tabs.firstIndex { $0.id == shown } ?? 0
     if let d = try? JSONSerialization.data(withJSONObject: ["tabs": urls.map { ["url": $0] }, "shown": idx]) {
       _ = Folder.writeAtomic(folder + "/tabs.json", d)
     }
   }
 
-  /// The hook's cookies are set before any page of this space loads.
+  /// The kept session cookies, then the hook's cookies, are set before any page of this space loads.
   func start() {
     let folder = self.folder
-    DispatchQueue.global().async {
-      let r = Hook.run(folder: folder)
-      DispatchQueue.main.async { self.applyHook(r) { self.openSaved() } }
+    app?.afterRestore {
+      DispatchQueue.global().async {
+        let r = Hook.run(folder: folder)
+        DispatchQueue.main.async { self.applyHook(r) { self.openSaved() } }
+      }
     }
   }
 
@@ -541,6 +551,7 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
   }
 
   func openSaved() {
+    guard !closed else { return }
     let urls = saved.isEmpty ? ["about:blank"] : saved
     for u in urls { _ = addTab(view: nil, url: u, show: false) }
     shown = tabs[min(max(savedShown, 0), tabs.count - 1)].id
@@ -558,6 +569,7 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
     v.uiDelegate = self
     v.autoresizingMask = [.width, .height]
     let t = Tab(id: "t\(nextTab)", view: v, space: self)
+    t.page = url.flatMap { URL(string: $0) }
     nextTab += 1
     let props: [(PartialKeyPath<WKWebView>, WKWebExtension.TabChangedProperties)] =
       [(\WKWebView.title, .title), (\WKWebView.url, .URL), (\WKWebView.isLoading, .loading), (\WKWebView.canGoBack, []), (\WKWebView.canGoForward, [])]
@@ -565,6 +577,8 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
       let note: () -> Void = { [weak self, weak t] in
         guard let self = self, let t = t else { return }
         if !p.isEmpty { self.controller?.didChangeTabProperties(p, for: t) }
+        // WebKit shows a load's address before it commits; only a committed page's own address is followed.
+        if p == .URL, !t.posted, let u = t.view.url, t.view.backForwardList.currentItem?.url == u { t.page = u }
         self.changed()
         if p == .title || p == .URL { self.save() }
       }
@@ -680,6 +694,7 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
 
   func shutdown() {
     save()
+    closed = true
     hosts.forEach { $0.close() }
     if let c = controller {
       for t in tabs { c.didCloseTab(t, windowIsClosing: true) }
@@ -737,7 +752,17 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
       decisionHandler(.cancel, preferences)
       return
     }
+    if a.targetFrame?.isMainFrame ?? true, let t = tab(w) { t.method = a.request.httpMethod }
     decisionHandler(.allow, preferences)
+  }
+
+  func tab(_ w: WKWebView) -> Tab? { tabs.first { $0.view === w } }
+
+  func webView(_ w: WKWebView, didCommit n: WKNavigation!) {
+    guard let t = tab(w) else { return }
+    t.posted = t.method == "POST"
+    if !t.posted, let u = w.url { t.page = u }
+    save()
   }
 
   func webView(_ w: WKWebView, decidePolicyFor r: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -1206,6 +1231,9 @@ final class Helper: NSObject, NSApplicationDelegate {
   var timers: [Timer] = []
   var lockFD: Int32 = -1
   var lastWatchCheck = Date().timeIntervalSince1970
+  var store: WKWebsiteDataStore!
+  /// Space starts waiting for the kept session cookies to be set; nil once they are.
+  var restoring: [() -> Void]? = []
 
   func applicationDidFinishLaunching(_ n: Notification) {
     try? FileManager.default.createDirectory(atPath: (Env.state as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
@@ -1218,6 +1246,8 @@ final class Helper: NSObject, NSApplicationDelegate {
     ftruncate(lockFD, 0)
     _ = pidText.withUnsafeBytes { write(lockFD, $0.baseAddress, $0.count) }
     Log.line("started pid \(getpid())\(Env.test ? " (test)" : "")")
+    store = WKWebsiteDataStore(forIdentifier: sharedStoreID())
+    restoreSessionCookies()
     if let v = NSDictionary(contentsOfFile: "/Applications/Safari.app/Contents/Info.plist")?["CFBundleShortVersionString"] as? String,
        v.allSatisfy({ $0.isNumber || $0 == "." }), !v.isEmpty {
       Helper.userAgentName = "Version/\(v) Safari/605.1.15"
@@ -1321,7 +1351,7 @@ final class Helper: NSObject, NSApplicationDelegate {
     guard Core.validKey(key) else { return nil }
     let folder = Env.state + "/spaces/" + key
     guard Folder.ensure(folder) else { Log.line("space \(key): folder refused"); return nil }
-    let s = Space(key: key, folder: folder, app: self)
+    let s = Space(key: key, folder: folder, store: store, app: self)
     spaces[key] = s
     Log.line("space \(key): opened")
     s.changed()
@@ -1334,7 +1364,7 @@ final class Helper: NSObject, NSApplicationDelegate {
   var passing = false
 
   func pass() {
-    if passing { return }
+    if passing || quitting { return }
     passing = true
     defer { passing = false }
     readCopies()
@@ -1575,8 +1605,90 @@ final class Helper: NSObject, NSApplicationDelegate {
     guard !quitting else { return }
     quitting = true
     for s in spaces.values { s.shutdown() }
+    keepSessionCookies()
     Log.line("quit")
     exit(0)
+  }
+
+  // MARK: The shared store and its session cookies
+
+  /// The id in <state>/store (0600); else, chosen once, the store on disk with the most bytes (an earlier version's
+  /// per-space store, or the one used before the state folder was deleted), or a new one.
+  func sharedStoreID() -> UUID {
+    let path = Env.state + "/store"
+    if let (d, _) = Folder.readSmall(path, limit: 64, mode: 0o600),
+       let u = UUID(uuidString: String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) { return u }
+    let dir = NSHomeDirectory() + "/Library/WebKit/" + (Bundle.main.bundleIdentifier ?? "-") + "/WebsiteDataStore"
+    let id: UUID
+    if let u = Folder.largestStore(in: dir) {
+      id = u
+      Log.line("shared store: the one with the most data")
+    } else {
+      // "@all" is no valid space key, so this is no space's old store.
+      id = Core.storeUUID(key: "@all", salt: Env.salt)
+      Log.line("shared store: new")
+    }
+    _ = Folder.writeAtomic(path, Data((id.uuidString + "\n").utf8))
+    return id
+  }
+
+  func afterRestore(_ f: @escaping () -> Void) {
+    if restoring != nil { restoring?.append(f) } else { f() }
+  }
+
+  /// The file is deleted as it is read, so its cookies are set back at most once.
+  func restoreSessionCookies() {
+    let path = Env.state + "/session-cookies"
+    let ready = { let q = self.restoring ?? []; self.restoring = nil; q.forEach { $0() } }
+    var st = stat()
+    guard lstat(path, &st) == 0 else { ready(); return }
+    guard let d = Folder.takePrivate(path, limit: 1 << 20), let cs = Core.sessionCookies(d) else {
+      Log.line("session cookies file refused")
+      ready()
+      return
+    }
+    let group = DispatchGroup()
+    var n = 0
+    for c in cs {
+      guard let hc = Hook.httpCookie(c) else { continue }
+      n += 1
+      group.enter()
+      store.httpCookieStore.setCookie(hc) { group.leave() }
+    }
+    group.notify(queue: .main) {
+      Log.line("restored \(n) session cookies")
+      ready()
+    }
+  }
+
+  /// WebKit never writes a cookie with no expiry to disk, so they are kept here for the next start. Waits at most 2 s,
+  /// first for a restore still setting the last ones back (their file is already gone).
+  func keepSessionCookies() {
+    guard let store = store else { return }
+    let end = Date().addingTimeInterval(2)
+    func spin(until: () -> Bool) {
+      while !until() && Date() < end { _ = RunLoop.main.run(mode: .default, before: min(end, Date().addingTimeInterval(0.05))) }
+    }
+    spin { restoring == nil }
+    var done = false
+    store.httpCookieStore.getAllCookies { all in
+      done = true
+      let keep = all.filter { $0.isSessionOnly }.map {
+        Core.CookieSpec(name: $0.name, value: $0.value, domain: $0.domain, path: $0.path, secure: $0.isSecure,
+                        httpOnly: $0.isHTTPOnly, expires: nil, sameSite: $0.sameSitePolicy?.rawValue.lowercased())
+      }
+      let path = Env.state + "/session-cookies"
+      let d = Core.sessionCookiesData(keep)
+      if keep.isEmpty {
+        unlink(path)
+      } else if d.count > 1 << 20 || !Folder.writeAtomic(path, d) {
+        Log.line("session cookies not kept: over 1 MiB, or the file was not written")
+        return
+      }
+      Log.line("kept \(keep.count) session cookies (\(Set(keep.map { $0.domain }).count) sites)")
+    }
+    spin { done }
+    if !done { Log.line("session cookies not kept: the cookie store did not answer in 2 s") }
   }
 }
 

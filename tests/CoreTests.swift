@@ -11,7 +11,7 @@ struct CoreTests {
 
   static func main() {
     keys(); uuid(); addresses(); hook(); negotiate(); inputs(); chords(); placement(); crashes()
-    extensionKeys(); owners(); manifests(); frames(); agents()
+    extensionKeys(); owners(); manifests(); frames(); agents(); sessionCookies(); privateFiles(); stores()
     print("core: \(pass) passed, \(fail) failed")
     exit(fail == 0 ? 0 : 1)
   }
@@ -372,5 +372,83 @@ struct CoreTests {
     for h in hostile { ok(why(h) != nil, "hostile ask \(h.prefix(50).debugDescription) refused") }
     ok(Core.agentStatus(Core.Ask(op: .key, key: "tab")) == "Agent: pressed tab", "status after a key")
     ok(Core.agentStatus(Core.Ask(op: .tabs)) == nil, "listing tabs changes no status")
+  }
+
+  static func sessionCookies() {
+    ok(Core.sessionCookies(json("not json")) == nil, "session cookies: bad JSON refused")
+    ok(Core.sessionCookies(json("{\"a\": 1}")) == nil, "session cookies: an object refused")
+    ok(Core.sessionCookies(json("[]")) == [], "session cookies: an empty array")
+    let file = """
+    [{"name": "s1", "value": "v", "domain": "127.0.0.1", "path": "/p", "secure": true, "httpOnly": true, "sameSite": "lax"},
+     {"name": "s2", "value": "v", "domain": ".example.test", "sameSite": "none"},
+     {"name": "e", "value": "v", "domain": "example.test", "expires": 1900000000},
+     {"name": "a=b", "value": "v", "domain": "example.test"},
+     {"name": "n", "value": "v", "domain": ""}, 7, "x"]
+    """
+    let got = Core.sessionCookies(json(file)) ?? []
+    ok(got.map { $0.name } == ["s1", "s2"], "session cookies: an expiry, a bad name, no domain and non-objects skipped: \(got.map { $0.name })")
+    ok(got.first == Core.CookieSpec(name: "s1", value: "v", domain: "127.0.0.1", path: "/p", secure: true, httpOnly: true, expires: nil, sameSite: "lax"),
+       "session cookies: every field kept")
+    ok(got.last?.sameSite == nil, "session cookies: an unknown SameSite is dropped")
+    ok(Core.sessionCookies(Core.sessionCookiesData(got)) == got, "session cookies: written and read back unchanged")
+  }
+
+  static func privateFiles() {
+    let dir = NSTemporaryDirectory() + "coretests-\(getpid())"
+    mkdir(dir, 0o700)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    func put(_ name: String, _ body: String, mode: mode_t) -> String {
+      let p = dir + "/" + name
+      FileManager.default.createFile(atPath: p, contents: Data(body.utf8))
+      chmod(p, mode)
+      return p
+    }
+    let good = put("good", "[1]", mode: 0o600)
+    ok(Folder.takePrivate(good, limit: 64) == Data("[1]".utf8), "private file: a 0600 file of ours is read")
+    ok(access(good, F_OK) != 0, "private file: and deleted")
+    for (name, mode) in [("g644", 0o644), ("g640", 0o640), ("g700", 0o700), ("g400", 0o400)] as [(String, mode_t)] {
+      let p = put(name, "[1]", mode: mode)
+      ok(Folder.takePrivate(p, limit: 64) == nil && access(p, F_OK) != 0, "private file: mode \(String(mode, radix: 8)) refused and deleted")
+    }
+    let big = put("big", String(repeating: "x", count: 65), mode: 0o600)
+    ok(Folder.takePrivate(big, limit: 64) == nil && access(big, F_OK) != 0, "private file: over the limit refused and deleted")
+    let target = put("target", "[1]", mode: 0o600)
+    symlink(target, dir + "/link")
+    ok(Folder.takePrivate(dir + "/link", limit: 64) == nil, "private file: a symlink refused")
+    var st = stat()
+    ok(lstat(dir + "/link", &st) != 0 && access(target, F_OK) == 0, "private file: the symlink deleted, its target kept")
+    mkfifo(dir + "/fifo", 0o600)
+    ok(Folder.takePrivate(dir + "/fifo", limit: 64) == nil && lstat(dir + "/fifo", &st) != 0, "private file: a FIFO refused and deleted")
+    mkdir(dir + "/folder", 0o700)
+    ok(Folder.takePrivate(dir + "/folder", limit: 64) == nil && access(dir + "/folder", F_OK) == 0, "private file: a folder refused, left")
+    ok(Folder.takePrivate(dir + "/missing", limit: 64) == nil, "private file: missing")
+    let shared = put("shared", "x", mode: 0o644)
+    ok(Folder.readSmall(shared, limit: 64)?.0 == Data("x".utf8), "small file: any mode by default")
+    ok(Folder.readSmall(shared, limit: 64, mode: 0o600) == nil && access(shared, F_OK) == 0, "small file: a wrong mode refused, left")
+    chmod(shared, 0o600)
+    ok(Folder.readSmall(shared, limit: 64, mode: 0o600)?.0 == Data("x".utf8), "small file: the asked mode read")
+  }
+
+  static func stores() {
+    let dir = NSTemporaryDirectory() + "coretests-stores-\(getpid())"
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let a = Core.storeUUID(key: "a"), b = Core.storeUUID(key: "b"), c = Core.storeUUID(key: "c")
+    ok(Folder.largestStore(in: dir) == nil, "stores: no folder")
+    func fill(_ name: String, _ n: Int) {
+      let p = dir + "/" + name + "/sub"
+      try? FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true)
+      FileManager.default.createFile(atPath: p + "/f", contents: Data(count: n))
+    }
+    try? FileManager.default.createDirectory(atPath: dir + "/" + c.uuidString.lowercased(), withIntermediateDirectories: true)
+    ok(Folder.largestStore(in: dir) == nil, "stores: an empty one is none")
+    fill(a.uuidString.lowercased(), 10)
+    fill(b.uuidString, 100)
+    fill("not-a-uuid", 10000)
+    let big = dir + "/big"
+    FileManager.default.createFile(atPath: big, contents: Data(count: 50000))
+    symlink(big, dir + "/" + c.uuidString.lowercased() + "/link")
+    ok(Folder.largestStore(in: dir) == b, "stores: the folder with the most bytes, any case; a symlink counts nothing")
+    symlink(dir + "/not-a-uuid", dir + "/" + Core.storeUUID(key: "d").uuidString.lowercased())
+    ok(Folder.largestStore(in: dir) == b, "stores: a folder name not a UUID, or a symlinked folder, is not counted")
   }
 }

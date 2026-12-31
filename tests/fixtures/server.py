@@ -19,6 +19,12 @@ PAGES = {
 <a id=next href=/second>Next page</a> <a id=filelink href="file:///etc/hosts">File link</a>
 <div id=ed contenteditable=true aria-label=Notes></div>""",
     "/fileframe": "<!doctype html><title>File frame</title><iframe src='file:///etc/hosts'></iframe>",
+    "/app": """<!doctype html><title>App page</title>
+<form id=login action=/login method=post><input name=u value=x></form>
+<form id=stop action=/stop method=post><input name=u value=x></form>
+<form id=blankpost action=about:blank method=post><input name=u value=x></form>
+<form id=datapost action="data:text/html,x" method=post><input name=u value=x></form>""",
+    "/home": "<!doctype html><title>Home page</title><p>home</p>",
 }
 
 
@@ -44,10 +50,24 @@ class H(http.server.BaseHTTPRequestHandler):
         if u.path == "/setcookie":
             name = q.get("name", ["c"])[0]
             return self.send(200, "<title>Cookie set</title>ok", [("Set-Cookie", "%s=1; Path=/; Max-Age=86400" % name)])
+        if u.path == "/setsession":
+            return self.send(200, "<title>Session set</title>ok", [("Set-Cookie", "SESSNAME=SESSVAL1; Path=/; SameSite=Lax"),
+                                                                     ("Set-Cookie", "SESSHTTP=SESSVAL2; Path=/; HttpOnly")])
+        if u.path == "/delsession":
+            return self.send(200, "<title>Session deleted</title>ok", [("Set-Cookie", "SESSNAME=; Path=/; Max-Age=0")])
         if u.path == "/basic":
             return self.send(401, "<title>Need auth</title>no", [("WWW-Authenticate", 'Basic realm="fixture"')])
         if u.path == "/download":
             return self.send(200, "file body", [("Content-Disposition", 'attachment; filename="../../evil name.txt"')])
+        return self.send(404, "<title>Not found</title>")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/login":
+            return self.send(303, "", [("Location", "/home")])
+        if u.path == "/stop":
+            return self.send(200, "<!doctype html><title>Stay signed in</title><p>stop</p>")
         return self.send(404, "<title>Not found</title>")
 
 

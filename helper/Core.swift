@@ -127,6 +127,7 @@ enum Core {
   struct CookieSpec: Equatable {
     var name: String, value: String, domain: String, path: String
     var secure: Bool, httpOnly: Bool, expires: Double?
+    var sameSite: String? = nil
   }
 
   struct HookResult: Equatable {
@@ -179,6 +180,29 @@ enum Core {
     }
     r.nativeHosts = Dictionary(uniqueKeysWithValues: hosts.sorted { $0.0 < $1.0 }.prefix(8).map { $0 })
     return .success(r)
+  }
+
+  // MARK: Session cookies
+
+  /// The session-cookies file -> its cookies; nil when it is not a JSON array. Entries the hook's rules refuse, and
+  /// entries with an expiry, are skipped.
+  static func sessionCookies(_ data: Data) -> [CookieSpec]? {
+    guard let a = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
+    return a.compactMap { o in
+      guard var c = cookie(o), c.expires == nil else { return nil }
+      let s = (o as? [String: Any])?["sameSite"] as? String
+      c.sameSite = s == "lax" || s == "strict" ? s : nil
+      return c
+    }
+  }
+
+  static func sessionCookiesData(_ cs: [CookieSpec]) -> Data {
+    let a: [[String: Any]] = cs.map { c in
+      var o: [String: Any] = ["name": c.name, "value": c.value, "domain": c.domain, "path": c.path, "secure": c.secure, "httpOnly": c.httpOnly]
+      if let s = c.sameSite { o["sameSite"] = s }
+      return o
+    }
+    return (try? JSONSerialization.data(withJSONObject: a, options: [.sortedKeys])) ?? Data("[]".utf8)
   }
 
   // MARK: Extensions and native hosts
@@ -576,17 +600,53 @@ enum Folder {
     return true
   }
 
-  /// A regular file of at most `limit` bytes, opened without following a symlink and without blocking on a FIFO.
-  static func readSmall(_ path: String, limit: Int) -> (Data, Double)? {
+  /// A regular file of ours of at most `limit` bytes (and of `mode`, when given), opened without following a symlink
+  /// and without blocking on a FIFO.
+  static func readSmall(_ path: String, limit: Int, mode: mode_t? = nil) -> (Data, Double)? {
     let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     guard fd >= 0 else { return nil }
     defer { close(fd) }
     var st = stat()
-    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), Int(st.st_size) <= limit else { return nil }
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), Int(st.st_size) <= limit,
+          mode.map({ st.st_mode & 0o7777 == $0 }) ?? true else { return nil }
     var buf = [UInt8](repeating: 0, count: Int(st.st_size) + 1)
     let n = read(fd, &buf, buf.count)
     guard n >= 0, n <= limit else { return nil }
     return (Data(buf[0..<n]), mtime(st))
+  }
+
+  /// The file's bytes when it is a regular file of ours, mode 0600 and at most `limit` bytes. The name is unlinked
+  /// whatever it is (a symlink itself, never its target), so a file is used at most once.
+  static func takePrivate(_ path: String, limit: Int) -> Data? {
+    defer { unlink(path) }
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), st.st_mode & 0o7777 == 0o600,
+          Int(st.st_size) <= limit else { return nil }
+    var buf = [UInt8](repeating: 0, count: Int(st.st_size) + 1)
+    let n = read(fd, &buf, buf.count)
+    guard n >= 0, n <= limit else { return nil }
+    return Data(buf[0..<n])
+  }
+
+  /// Of the folders in `dir` named by a UUID (any case), the one holding the most bytes in regular files; nil when
+  /// none holds any. Symlinks are never followed.
+  static func largestStore(in dir: String) -> UUID? {
+    var best: (id: UUID, bytes: Int64)?
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
+      guard let u = UUID(uuidString: name) else { continue }
+      let root = dir + "/" + name
+      var st = stat()
+      guard lstat(root, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+      var total: Int64 = 0
+      for case let rel as String in FileManager.default.enumerator(atPath: root) ?? NSEnumerator() {
+        if lstat(root + "/" + rel, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG { total += Int64(st.st_size) }
+      }
+      if total > 0, total > best?.bytes ?? 0 { best = (u, total) }
+    }
+    return best?.id
   }
 
   static func mtime(_ st: stat) -> Double {

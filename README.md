@@ -2,8 +2,10 @@
 
 A Herdr tab that shows real web pages. The mod (`mod/browser-tab/`) draws the toolbar, the page-tab strip and the
 page area. The page itself is a WKWebView in a small helper app, `HerdrBrowserTab.app`, which shows it in a
-borderless panel laid over the page area. Each Herdr space has its own page tabs and its own web data (cookies,
-storage, sign-ins).
+borderless panel laid over the page area. Each Herdr space has its own page tabs; all spaces share one set of web
+data (cookies, storage, sign-ins), so a sign-in in one space is a sign-in in every space. Cookies that last only for
+a browser session are kept while the helper is quit and set back when it starts. A page tab reopens at the last page
+it reached without a form POST, so it never reopens on a sign-in form's answer.
 
 Needs macOS 15.4 or later, Herdr 0.1.21 or later and `/usr/bin/swiftc` (`xcode-select --install`).
 
@@ -83,7 +85,7 @@ loads, with the space's state folder as its one argument, no shell, a 10 s limit
 prints one JSON object:
 
 - `cookies`: objects with `name`, `value`, `domain`, `path`, `secure`, `httpOnly`, `expires` (epoch seconds), set
-  in that space before any page loads. Malformed entries are skipped; at most 500 are used.
+  before the space's first page loads (every space sees them). Malformed entries are skipped; at most 500 are used.
 - `watch`: absolute file paths (at most 16). When one changes, the hook runs again and its cookies are set in every
   open space.
 - `negotiateHosts`: `https://host` or `https://.domain` patterns that may answer a Kerberos challenge. Without
@@ -108,7 +110,11 @@ native messages, are never logged or shown.
 
 - `~/.local/state/herdr-browser-tab/` (0700): `run/in/<copy>.json` from each mod copy,
   `spaces/<space>/state.json` and `tabs.json` from the helper, `spaces/<space>/ask/` and `answer/` for
-  `browser-tab` and terminal links, and `helper.log`. The mod, `browser-tab` and the helper talk only through
+  `browser-tab` and terminal links, `store` (the id of the one web data store), `session-cookies` (0600: the
+  session-only cookies kept while the helper is quit, deleted as they are set back), and `helper.log`. When `store`
+  is missing or not 0600, the helper picks the web data store on disk with the most data (an earlier version's
+  per-space store, or the one used before a `remove.sh` without `--data`), so its sign-ins stay; the other stores
+  stay on disk unused (`remove.sh --data` deletes them). The mod, `browser-tab` and the helper talk only through
   these files; the helper opens no network port of its own.
 
 ## Tests

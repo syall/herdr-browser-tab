@@ -2,9 +2,11 @@
 # The helper driven headless through its files, as helper.sh sets it up: argv = app, wins tool, fake Herdr app, temp.
 # Pages come from a 127.0.0.1 fixture server; the sign-in hook is fixtures/hook.sh. The panel is placed far off
 # screen (x -30000), so nothing shows.
+import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import stat
@@ -12,6 +14,7 @@ import string
 import subprocess
 import sys
 import time
+import uuid
 
 APP, WINS, FAKE, T, CLI = sys.argv[1:6]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -158,6 +161,15 @@ class Copy:
 
     def close(self):
         self.write(closed=True)
+
+
+def opened(home, key, mark):
+    """A new copy of space key, once the helper has read its file and opened the space after log offset mark. The
+    helper drops the commands already in a copy's file when it first reads it, and state.json is the last run's until
+    the space opens."""
+    c = Copy(home, key)
+    wait(lambda: "copy %s for space %s" % (c.name, key) in home.log()[mark:] and "space %s: opened" % key in home.log()[mark:], 15)
+    return c
 
 
 def panel(c, want, timeout=3):
@@ -477,35 +489,53 @@ def run(base):
     late.cmd("newTab")
     ok(wait(lambda: len(fs.st()["tabs"]) == n0 + 1, 5), "R14 a later command is applied")
 
+    posted = saved_pages(A, base)
     agents(A, base, a)
     hosts_running, ext_hook = extensions(A, base)
 
-    # R2: cookies and tabs survive a helper restart; spaces never share a store
+    # cookies and tabs survive a helper restart; every space shares one store; session cookies are kept
     a.nav(base + "/setcookie?name=onlyA", "Cookie set")
+    a.nav(base + "/setsession", "Session set")
+    a.nav(base + "/page", "Fixture page")
     a.cmd("newTab")
     wait(lambda: len(a.st()["tabs"]) == 2, 5)
     a.nav(base + "/second", "Second page")
     b = Copy(A, "spB")
     wait(lambda: b.shown(), 15)
     b.nav(base + "/page", "Fixture page")
-    ok("onlyA" not in (b.eval("return document.cookie") or ""), "R2 space B does not see space A's cookie")
+    ok("onlyA=1" in (b.eval("return document.cookie") or ""), "shared store: space B sees space A's cookie")
     tabs_before = [t["url"] for t in a.st()["tabs"]]
     time.sleep(1.5)
+    t0 = time.time()
     A.stop()
-    ok(A.pid() is None, "R2 the helper stopped")
+    ok(A.pid() is None and time.time() - t0 < 5, "R2 the helper stopped (%.1f s)" % (time.time() - t0))
     ok(wait(lambda: hosts_running() == 0, 5), "R20 the helper's quit kills a host still connected", hosts_running())
+    sess = A.state + "/session-cookies"
+    kept = names_in(sess)
+    ok(os.path.exists(sess) and stat.S_IMODE(os.lstat(sess).st_mode) == 0o600, "session cookies: the file is 0600 after a SIGTERM quit")
+    ok({"SESSNAME", "SESSHTTP"} <= kept and "onlyA" not in kept, "session cookies: session ones kept, not one with an expiry", sorted(kept)[:10])
+    mark = len(A.log())
     A.launch(idle=4)
     pid = wait(A.pid, 15)
-    a = Copy(A, "spA")
-    b = Copy(A, "spB")
+    a = opened(A, "spA", mark)
+    b = opened(A, "spB", mark)
     ok(wait(lambda: a.st() and [t["url"] for t in a.st()["tabs"]] == tabs_before, 15), "R2 page tabs come back after a restart", (tabs_before, a.st()))
+    ok(wait(lambda: not os.path.lexists(sess), 5), "session cookies: the file is gone after the restore")
     a.cmd("showTab", id=a.st()["tabs"][0]["id"])
     time.sleep(0.5)
     a.nav(base + "/page", "Fixture page")
-    ok("onlyA=1" in (a.eval("return document.cookie") or ""), "R2 a cookie set in space A is there after a restart")
+    ok([t["url"] for t in a.st()["tabs"]] == [base + "/page", base + "/second"], "R2 commands sent right after a restart are applied", a.st())
+    got = a.eval("return document.cookie") or ""
+    ok("onlyA=1" in got, "R2 a cookie set in space A is there after a restart")
+    ok("SESSNAME=SESSVAL1" in got, "session cookies: a session cookie is there after a SIGTERM restart", got[-200:])
     wait(lambda: b.shown(), 15)
     b.nav(base + "/page", "Fixture page")
-    ok("onlyA" not in (b.eval("return document.cookie") or ""), "R2 and not in space B after a restart")
+    got = b.eval("return document.cookie") or ""
+    ok("onlyA=1" in got and "SESSNAME=SESSVAL1" in got, "shared store: and in space B after a restart")
+    p = Copy(A, "spPost")
+    ok(wait(lambda: p.st() and [t["url"] for t in p.st()["tabs"]] == posted, 15),
+       "saved pages: a tab left on a POST result reopens at the page before it", (posted, p.st()))
+    p.close()
 
     # R13: idle quit (short test value) after the last heartbeat
     a.close(); b.close()
@@ -514,13 +544,16 @@ def run(base):
     ok(gone and time.time() - t0 < 10, "R13 the helper quits after the last heartbeat (idle %.1f s)" % (time.time() - t0))
 
     # R20.6: closing a space kills its hosts; R20.4: a first hook run that fails, then a good one
+    ok("SESSNAME" in names_in(sess), "session cookies: kept at an idle quit")
+    mark = len(A.log())
     A.launch(idle=4)
     wait(A.pid, 15)
-    a = Copy(A, "spA")
+    a = opened(A, "spA", mark)
     A.hook_out(ext_hook)
-    e3 = Copy(A, "spExt3")
+    e3 = opened(A, "spExt3", mark)
     ok(wait(lambda: (a.write(), e3.write(), e3.shown())[2], 20), "R20 a space with an extension opens after a restart")
     e3.nav(base + "/page", "Fixture page")
+    ok("SESSNAME=SESSVAL1" in (e3.eval("return document.cookie") or ""), "session cookies: there after an idle quit and a restart with none new")
     wait(lambda: e3.eval("return document.documentElement.dataset.extRuns || ''") == "1", 5)
     ext(e3, "hold", host="fixture_host", n=1, msg={"mode": "silent"})
     ok(wait(lambda: (a.write(), hosts_running() == 1)[1], 5), "R20.6 a host held by a space runs", hosts_running())
@@ -546,9 +579,10 @@ def run(base):
 
     # R13: Herdr's termination notice
     fake_id = os.environ["FAKE_ID"]
+    mark = len(A.log())
     A.launch(idle=60, extra=["HERDR_BROWSER_TAB_HERDR_ID=" + fake_id])
     pid = wait(A.pid, 15)
-    a = Copy(A, "spA")
+    a = opened(A, "spA", mark)
     subprocess.run(["/usr/bin/open", "-g", "-j", FAKE])
     fpid = wait(lambda: subprocess.run(["/usr/bin/pgrep", "-f", FAKE + "/Contents/MacOS/"], capture_output=True, text=True).stdout.split(), 10)
     ok(fpid, "fake Herdr started")
@@ -556,14 +590,17 @@ def run(base):
     if fpid:
         os.kill(int(fpid[0]), signal.SIGTERM)
     ok(wait(lambda: A.pid() is None, 10), "R13 the helper quits when Herdr quits")
+    ok("SESSNAME" in names_in(sess), "session cookies: kept when Herdr quits")
 
     # R20.6: the app's own terminate (its Quit item, an AppleEvent quit) ends the hosts, through quit() once
+    mark = len(A.log())
     A.launch(idle=60)
     wait(A.pid, 15)
     A.hook_out(ext_hook)
-    e5 = Copy(A, "spExt5")
+    e5 = opened(A, "spExt5", mark)
     ok(wait(lambda: e5.shown(), 20), "R20 a space with an extension opens again")
     e5.nav(base + "/page", "Fixture page")
+    ok("SESSNAME=SESSVAL1" in (e5.eval("return document.cookie") or ""), "session cookies: there after Herdr quit and a restart")
     wait(lambda: e5.eval("return document.documentElement.dataset.extRuns || ''") == "1", 5)
     ext(e5, "hold", host="fixture_host", n=1, msg={"mode": "silent"})
     ok(wait(lambda: hosts_running() == 1, 5), "R20.6 a held host runs before terminate", hosts_running())
@@ -572,6 +609,38 @@ def run(base):
     ok(wait(lambda: A.pid() is None, 10), "R20.6 terminate ends the helper")
     ok(wait(lambda: hosts_running() == 0, 5), "R20.6 terminate kills a host still connected", hosts_running())
     ok(A.log().count(" quit\n") == quits + 1, "R20.6 terminate runs quit once", A.log()[-300:])
+    ok("SESSNAME" in names_in(sess), "session cookies: kept at the Quit item (terminate)")
+
+    # session cookies: after terminate they come back; one the site deletes stays deleted
+    A.hook_out({"cookies": []})
+    mark = len(A.log())
+    A.launch(idle=60)
+    wait(A.pid, 15)
+    a = opened(A, "spA", mark)
+    wait(lambda: a.shown(), 15)
+    a.nav(base + "/page", "Fixture page")
+    ok("SESSNAME=SESSVAL1" in (a.eval("return document.cookie") or ""), "session cookies: there after terminate and a restart")
+    ok(not [t for t in a.st()["tabs"] if "/setsession" in t["url"]], "session cookies: no saved page sets the cookie again", a.st()["tabs"])
+    a.nav(base + "/delsession", "Session deleted")
+    A.stop()
+    kept = names_in(sess)
+    ok("SESSNAME" not in kept and "SESSHTTP" in kept, "session cookies: one the site deleted is not kept", sorted(kept)[:10])
+    mark = len(A.log())
+    A.launch(idle=60)
+    wait(A.pid, 15)
+    a = opened(A, "spA", mark)
+    wait(lambda: a.shown(), 15)
+    a.nav(base + "/page", "Fixture page")
+    ok("SESSNAME" not in (a.eval("return document.cookie") or ""), "session cookies: and it is gone after a restart")
+    A.stop()
+    lg = A.log()
+    ok(re.search(r"kept \d+ session cookies \(\d+ sites\)", lg) and re.search(r"restored \d+ session cookies", lg) and "shared store: new" in lg,
+       "session cookies: the log has the counts", lg[-400:])
+    ok("SESSVAL" not in lg and "SESSNAME" not in lg and "SESSHTTP" not in lg, "session cookies: no name or value in the log")
+
+    hostile_session_files(base)
+    store_choice()
+    hung_store(base)
 
     # R15: a state folder that is a symlink is refused
     S = Home("s")
@@ -580,6 +649,226 @@ def run(base):
     S.launch()
     time.sleep(3)
     ok(not os.listdir(T + "/real-state"), "R15 a symlinked state folder is refused", os.listdir(T + "/real-state"))
+
+
+def names_in(path):
+    """The cookie names in a session-cookies file (a test fixture's own cookies); empty when there is none."""
+    try:
+        return {c.get("name") for c in json.load(open(path))}
+    except (OSError, ValueError):
+        return set()
+
+
+def saved(home, key):
+    try:
+        return [t["url"] for t in json.load(open("%s/spaces/%s/tabs.json" % (home.state, key)))["tabs"]]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def saved_pages(A, base):
+    """tabs.json keeps the last page not reached by a form POST. Returns the saved list the space ends with."""
+    p = Copy(A, "spPost")
+    ok(wait(lambda: p.shown(), 15), "saved pages: a space opens", p.st())
+    is_saved = lambda want: wait(lambda: saved(A, "spPost") == want, 5)
+    submit = lambda form: p.eval("document.getElementById(%s).submit(); return 1" % json.dumps(form))
+    p.nav(base + "/app", "App page")
+    ok(is_saved([base + "/app"]), "saved pages: a GET page is saved", saved(A, "spPost"))
+    submit("login")
+    ok(wait(lambda: (p.shown() or {}).get("title") == "Home page", 10) and is_saved([base + "/home"]),
+       "saved pages: a POST that redirects with a GET saves the page it lands on", saved(A, "spPost"))
+    p.nav(base + "/app", "App page")
+    submit("stop")
+    ok(wait(lambda: (p.shown() or {}).get("title") == "Stay signed in", 10) and p.shown()["url"] == base + "/stop",
+       "saved pages: the POST result shows", p.shown())
+    time.sleep(0.5)
+    ok(is_saved([base + "/app"]), "saved pages: a POST result is never saved; the page before it is", saved(A, "spPost"))
+    p.eval("location.href = '/home'; return 1")
+    ok(wait(lambda: (p.shown() or {}).get("title") == "Home page", 10) and is_saved([base + "/home"]),
+       "saved pages: a POST result that goes on with a GET saves the GET page", saved(A, "spPost"))
+    p.nav(base + "/app", "App page")
+    submit("blankpost")
+    time.sleep(1)
+    ok(is_saved([base + "/app"]), "saved pages: a form POST to about:blank saves the page before it", (p.shown(), saved(A, "spPost")))
+    p.nav(base + "/app", "App page")
+    submit("datapost")
+    time.sleep(1)
+    ok(p.shown()["url"] == base + "/app" and is_saved([base + "/app"]), "saved pages: a form POST to a data: URL is refused, page kept",
+       (p.shown(), saved(A, "spPost")))
+    p.eval("history.pushState({}, '', '/app/pushed'); return 1")
+    ok(is_saved([base + "/app/pushed"]), "saved pages: a pushState on a GET page saves the pushed URL", saved(A, "spPost"))
+    p.eval("history.replaceState({}, '', '/app/replaced'); return 1")
+    ok(is_saved([base + "/app/replaced"]), "saved pages: a replaceState on a GET page saves the new URL", saved(A, "spPost"))
+    p.nav(base + "/app", "App page")
+    submit("stop")
+    wait(lambda: (p.shown() or {}).get("title") == "Stay signed in", 10)
+    p.cmd("newTab")
+    wait(lambda: len(p.st()["tabs"]) == 2, 5)
+    p.eval("const f = document.createElement('form'); f.method = 'post'; f.action = %s; document.body.appendChild(f); f.submit(); return 1"
+           % json.dumps(base + "/stop"))
+    ok(wait(lambda: (p.shown() or {}).get("title") == "Stay signed in", 10) and is_saved([base + "/app", "about:blank"]),
+       "saved pages: a tab whose first navigation is a POST saves about:blank", saved(A, "spPost"))
+    p.close()
+    return saved(A, "spPost")
+
+
+def hostile_session_files(base):
+    """A session-cookies file that is not a 0600 regular file of at most 1 MiB holding a JSON array is deleted, unused."""
+    H = Home("h")
+    os.makedirs(H.state, mode=0o700)
+    sess = H.state + "/session-cookies"
+    good = json.dumps([{"name": "HOSTOK", "value": "1", "domain": "127.0.0.1", "path": "/"}])
+    target = T + "/hostile-target"
+
+    def plant_link():
+        open(target, "w").write(good.replace("HOSTOK", "HOSTLINK"))
+        os.chmod(target, 0o600)
+        os.symlink(target, sess)
+
+    def plant(body, mode=0o600):
+        def f():
+            open(sess, "w").write(body)
+            os.chmod(sess, mode)
+        return f
+
+    cases = [("a symlink", plant_link, "HOSTLINK"), ("mode 0644", plant(good.replace("HOSTOK", "HOST644"), 0o644), "HOST644"),
+             ("over 1 MiB", plant(good.replace("HOSTOK", "HOSTBIG")[:-1] + ", \"" + "x" * (1 << 20) + "\"]"), "HOSTBIG"),
+             ("not JSON", plant("{not json"), "HOSTNJ"), ("a JSON object", plant('{"name": "HOSTOBJ"}'), "HOSTOBJ"),
+             ("valid", plant(good), "HOSTOK")]
+    for label, setup, name in cases:
+        setup()
+        H.launch()
+        wait(H.pid, 15)
+        c = Copy(H, "spHostile")
+        opened = wait(lambda: c.shown(), 15)
+        c.nav(base + "/page", "Fixture page")
+        got = c.eval("return document.cookie") or ""
+        gone = not os.path.lexists(sess)
+        if label == "valid":
+            ok(opened and gone and name + "=1" in got, "hostile session files: a valid one is restored and deleted", got)
+        else:
+            ok(opened and gone and name not in got, "hostile session files: %s is deleted, not used, the space opens" % label, (opened, gone, got))
+        H.stop()
+        if os.path.lexists(sess):
+            os.unlink(sess)
+    ok(os.path.exists(target), "hostile session files: a symlink's target is left alone")
+    ok(H.log().count("session cookies file refused") == 5, "hostile session files: each refusal is logged", H.log()[-600:])
+
+
+def store_uuid(key, salt):
+    b = bytearray(hashlib.sha256(("herdr-browser-tab:" + salt + key).encode()).digest()[:16])
+    b[6] = (b[6] & 0x0F) | 0x80
+    b[8] = (b[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(b)))
+
+
+def folder_bytes(root):
+    n = 0
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            st = os.lstat(os.path.join(d, f))
+            if stat.S_ISREG(st.st_mode):
+                n += st.st_size
+    return n
+
+
+def store_choice():
+    """The shared store is the store folder with the most bytes, kept in <state>/store; old folders stay."""
+    M = Home("m")
+    for k in ("spOld1", "spOld2"):
+        os.makedirs(M.state + "/spaces/" + k, mode=0o700)
+    bundle = os.environ["FAKE_ID"][:-len(".test-herdr")]
+    stores = os.path.join(os.environ["HOME"], "Library/WebKit", bundle, "WebsiteDataStore")
+    os.makedirs(stores, exist_ok=True)
+    # The earlier homes' stores sit in the same folder, so u2 is made larger than any of them.
+    most = max([folder_bytes(stores + "/" + n) for n in os.listdir(stores)] + [0])
+    u1, u2 = store_uuid("spOld1", M.h), store_uuid("spOld2", M.h)
+    for u, n in [(u1, 100), (u2, most + 20000)]:
+        os.makedirs(stores + "/" + u + "/fixture", exist_ok=True)
+        open(stores + "/" + u + "/fixture/pad", "wb").write(b"x" * n)
+
+    def start():
+        # shown() can be true from the last run's state.json, so this waits for this run's line in the log.
+        n = M.log().count("space spNew: opened")
+        M.launch()
+        wait(M.pid, 15)
+        Copy(M, "spNew")
+        return wait(lambda: M.log().count("space spNew: opened") > n, 15)
+
+    ok(start(), "store choice: a space opens")
+    sf = M.state + "/store"
+    got = open(sf).read().strip().lower() if os.path.exists(sf) else ""
+    ok(got == u2 and stat.S_IMODE(os.lstat(sf).st_mode) == 0o600, "store choice: the store with the most bytes, kept in <state>/store (0600)", (got, u1, u2))
+    ok("shared store: the one with the most data" in M.log(), "store choice: logged", M.log()[-300:])
+    ok(all(os.path.isdir(stores + "/" + u + "/fixture") for u in (u1, u2)), "store choice: no old store folder is removed")
+    M.stop()
+
+    # remove.sh without --data deletes <state> and keeps the WebKit folders: the same store comes back.
+    shutil.rmtree(M.state)
+    start()
+    got = open(sf).read().strip().lower() if os.path.exists(sf) else ""
+    ok(got == u2, "store choice: after the state folder is deleted, the same store is chosen again", (got, u2))
+    M.stop()
+
+    # A store file that is not 0600 is not used; the choice is made again and the file rewritten.
+    open(sf, "w").write(u1 + "\n")
+    os.chmod(sf, 0o644)
+    start()
+    got = open(sf).read().strip().lower()
+    ok(got == u2 and stat.S_IMODE(os.lstat(sf).st_mode) == 0o600, "store choice: a store file with mode 0644 is refused and rewritten",
+       (got, oct(os.lstat(sf).st_mode)))
+    M.stop()
+
+    open(stores + "/" + u1 + "/fixture/pad", "wb").write(b"x" * (most + 90000))
+    start()
+    ok(open(sf).read().strip().lower() == u2, "store choice: a later start keeps the id in the file")
+    M.stop()
+
+
+def net_pids():
+    """The test app's own WebKit networking processes, found by the files they hold under the test bundle id."""
+    bundle = os.environ["FAKE_ID"][:-len(".test-herdr")]
+    out = subprocess.run(["/usr/sbin/lsof", "-n", "-c", "com.apple.WebKit", "-Fpcn"], capture_output=True, text=True).stdout
+    pids, pid, cmd = set(), None, ""
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("c"):
+            cmd = line[1:]
+        elif line.startswith("n") and bundle in line and "Networking" in cmd:
+            pids.add(pid)
+    return pids
+
+
+def hung_store(base):
+    """R3.2: with the cookie store hung (its networking process stopped), a quit still ends in about 2 s."""
+    G = Home("g")
+    G.launch(idle=60)
+    wait(G.pid, 15)
+    g = Copy(G, "spHung")
+    ok(wait(lambda: g.shown(), 15), "hung store: a space opens")
+    g.nav(base + "/setsession", "Session set")
+    pids = wait(lambda: len(net_pids()) == 1 and net_pids(), 10) or set()
+    ok(len(pids) == 1, "hung store: the test app's own networking process is found", pids)
+    if len(pids) != 1:
+        G.stop()
+        return
+    for p in pids:
+        os.kill(p, signal.SIGSTOP)
+    try:
+        t0 = time.time()
+        os.kill(G.pid(), signal.SIGTERM)
+        gone = wait(lambda: G.pid() is None, 10)
+        dt = time.time() - t0
+        ok(gone and dt < 4, "hung store: the helper quits within about 2 s (%.1f s)" % dt)
+        ok("cookie store did not answer in 2 s" in G.log(), "hung store: the log says so", G.log()[-300:])
+        ok(not os.path.lexists(G.state + "/session-cookies"), "hung store: no session-cookies file written")
+    finally:
+        for p in pids:
+            try:
+                os.kill(p, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
 
 
 def agents(A, base, a):
