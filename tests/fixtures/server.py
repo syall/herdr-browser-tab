@@ -11,6 +11,13 @@ PAGES = {
 <input type=file id=file>""",
     "/second": "<!doctype html><title>Second page</title><p>second</p>",
     "/autopopup": "<!doctype html><title>Auto popup</title><script>window.open('/second')</script>",
+    "/form": """<!doctype html><title>Form page</title>
+<p id=msg>before</p><p>Fixture text FIXTEXT</p>
+<form id=form action=/second method=get><label for=name>Name</label><input id=name name=q><input id=pw type=password placeholder=Password></form>
+<button id=go onclick="document.getElementById('msg').textContent = 'clicked'">Go</button>
+<button class=dup>A</button><button class=dup>B</button>
+<a id=next href=/second>Next page</a> <a id=filelink href="file:///etc/hosts">File link</a>
+<div id=ed contenteditable=true aria-label=Notes></div>""",
     "/fileframe": "<!doctype html><title>File frame</title><iframe src='file:///etc/hosts'></iframe>",
 }
 

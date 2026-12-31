@@ -1,8 +1,10 @@
-// Tests of mod/browser-tab/main.js drawn against fake gpui-kit, gpui-base and herdr modules (fixtures/fake-*).
-// mod.sh copies main.js next to this file with its imports pointed at the fakes; run it through mod.sh.
+// Tests of mod/browser-tab/main.js and link.js against fake gpui-kit, gpui-base and herdr modules (fixtures/fake-*).
+// mod.sh copies them next to this file with their imports pointed at the fakes; run it through mod.sh.
 import BrowserTab from "./main.js";
 import { world, setFocus, makeHandle, makeCx, runTimers } from "./fake-world.mjs";
 import { HOME } from "./fake-herdr.mjs";
+import { handleLink } from "./link.js";
+import { toUrl } from "./lib.js";
 
 const say = globalThis.console?.log ?? globalThis.print;
 let pass = 0, fail = 0;
@@ -302,6 +304,86 @@ for (const herdr of ["press", "release", "deferred"]) {
   world.shownTab = "tab1";
   await beat(1);
   ok(opens() === 2, `shown again, it reopens the helper on the next beat (got ${opens()})`);
+}
+
+// Terminal link clicks: an http(s) link of a space with a Browser tab becomes one open ask there, and that tab is
+// shown; every other click passes.
+{
+  const ROOT = `${HOME}/.local/state/herdr-browser-tab/spaces`;
+  const A = { id: "spA", tabs: [{ id: "tbA1" }, { id: "tbA2" }] };
+  const B = { id: "spB", tabs: [{ id: "tbB1" }] };
+  const C = { id: "spC", tabs: [{ id: "tbC1" }] };
+  const R = { id: "mac/spR", tabs: [{ id: "mac/tbR1" }] };
+  const reset = () => {
+    world.files.clear();
+    world.ran = [];
+    world.execs = [];
+    world.statOut = null;
+    world.spaces = [A, B, C, R];
+    world.shownTab = "tbA1";
+    world.panes = [{ pane: "pA", tab: "tbA2", mod: "browser-tab" }, { pane: "pB", tab: "tbB1", mod: "browser-tab" },
+      { pane: "pC", tab: "tbC1", mod: null }, { pane: "pR", tab: "mac/tbR1", mod: "browser-tab" }];
+  };
+  const asks = () => [...world.files.keys()].filter((p) => p.includes("/ask/"));
+  const clickOn = (link, space) => handleLink({ link, source: { terminal: "t1", machine: null, cwd: null, pane: null, tab: null, space } });
+  const url = (u) => ({ kind: "url", raw: u, url: u });
+
+  reset();
+  let r = await clickOn(url("https://example.test/a?q=1"), "spB");
+  const made = asks();
+  ok(r === "handled" && made.length === 1 && made[0].startsWith(`${ROOT}/spB/ask/`) && /\/[a-z0-9]{16}\.json$/.test(made[0]),
+    `a link in space B (A shown) is one ask in B's folder (${r}, ${show(made)})`);
+  ok(made.length === 1 && show(JSON.parse(world.files.get(made[0]))) === show({ op: "open", url: "https://example.test/a?q=1" }),
+    `the ask opens the link (${made.length && world.files.get(made[0])})`);
+  ok(show(world.ran) === show([{ action: "space.select", args: { id: "spB" } }, { action: "tab.select", args: { id: "tbB1" } }]),
+    `space B and its Browser tab are shown (${show(world.ran)})`);
+  const mk = world.execs.find((e) => e.cmd === "/bin/mkdir" && e.args[0] === "-m");
+  ok(mk && mk.args[1] === "700" && mk.args.includes(`${ROOT}/spB/ask`), `the ask folder is made 0700 (${show(mk)})`);
+
+  reset();
+  r = await clickOn(url("HTTP://Example.test/"), "mac/spR");
+  ok(r === "handled" && asks()[0]?.startsWith(`${ROOT}/mac@spR/ask/`) && JSON.parse(world.files.get(asks()[0])).url === "http://Example.test/",
+    `a remote space's link goes to its machine@id folder, scheme lowered (${show(asks())})`);
+
+  const passes = [
+    ["a file link", { kind: "file", raw: "/etc/hosts", path: "/etc/hosts" }, "spA"],
+    ["mailto:", url("mailto:a@example.test"), "spA"], ["ftp://", url("ftp://example.test/"), "spA"],
+    ["javascript:", url("javascript:alert(1)"), "spA"], ["file:", url("file:///etc/passwd"), "spA"],
+    ["https:// with no host", url("https://"), "spA"], ["a space in it", url("https://a b"), "spA"],
+    ["userinfo", url("https://user@evil.test/"), "spA"], ["a control char", url("https://a.test\n-x"), "spA"],
+    ["no link", null, "spA"], ["source.space null", url("https://a.test/"), null], ["an unknown space", url("https://a.test/"), "spZ"],
+    ["a space without a Browser tab", url("https://a.test/"), "spC"], ["a space id that is not a string", url("https://a.test/"), 7],
+  ];
+  for (const [name, link, space] of passes) {
+    reset();
+    r = await clickOn(link, space);
+    ok(r === "pass" && asks().length === 0 && world.ran.length === 0, `${name}: pass, no ask, nothing shown (${r}, ${show(asks())})`);
+  }
+  reset();
+  world.statOut = "501 Directory\n501 Directory\n501 Symbolic Link\n501 Directory\n";
+  r = await clickOn(url("https://a.test/"), "spA");
+  ok(r === "pass" && asks().length === 0 && world.ran.length === 0, `a state folder that is a symlink: pass, no ask (${r})`);
+  reset();
+  world.statOut = "501 Directory\n501 Directory\n501 Directory\n0 Directory\n";
+  r = await clickOn(url("https://a.test/"), "spA");
+  ok(r === "pass" && asks().length === 0, `an ask folder that is someone else's: pass, no ask (${r})`);
+  reset();
+  world.mvCode = 1;
+  r = await clickOn(url("https://a.test/"), "spA");
+  world.mvCode = 0;
+  ok(r === "pass" && world.ran.length === 0, `an ask that could not be put in place: pass (${r})`);
+  world.spaces = null;
+}
+
+// The address field's refusals, which the browser-tab command gives with the same text.
+{
+  const no = "addresses are not opened here";
+  for (const [t, why] of [["javascript:alert(1)", `javascript: ${no}`], ["JAVASCRIPT:x", `JAVASCRIPT: ${no}`], ["file:///etc/passwd", `file: ${no}`],
+    ["data:text/html,x", `data: ${no}`], ["about:config", `about: ${no}`], ["about:blank#x", `about: ${no}`], ["https://", "That address has no host"],
+    ["https://%", "That address has no host"], ["http://a b", "A web address has no spaces or control characters"], ["", "Type a web address"],
+    ["https://a.test\n-x", "A web address has no spaces or control characters"]]) {
+    ok(toUrl(t).error === why, `toUrl ${show(t)}: ${why} (got ${show(toUrl(t))})`);
+  }
 }
 
 say(`mod: ${pass} passed, ${fail} failed`);

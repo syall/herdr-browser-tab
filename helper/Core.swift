@@ -1,4 +1,5 @@
-// Pure rules for the helper: no AppKit or WebKit, so CoreTests.swift compiles with this file alone.
+// Rules and private-file helpers shared by the helper and the browser-tab command: no AppKit or WebKit, so
+// CoreTests.swift compiles with this file alone.
 import CryptoKit
 import Foundation
 
@@ -445,6 +446,151 @@ enum Core {
     var c = URLComponents(url: u, resolvingAgainstBaseURL: false)
     c?.query = nil; c?.fragment = nil; c?.user = nil; c?.password = nil
     return c?.string ?? "-"
+  }
+
+  // MARK: Agents
+
+  static func validTerminalID(_ s: String) -> Bool {
+    s.range(of: "^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$", options: .regularExpression) != nil
+  }
+
+  /// A space id from Herdr -> its folder key, as the mod's spaceKey(): "<machine>/<id>" becomes "<machine>@<id>".
+  static func spaceKey(_ id: String) -> String? {
+    guard !id.contains("@") else { return nil }
+    let parts = id.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count <= 2 else { return nil }
+    let key = parts.joined(separator: "@")
+    return validKey(key) ? key : nil
+  }
+
+  enum SpaceOf: Equatable { case space(String), none, ambiguous }
+
+  /// `herdr-app ls` output -> the local space listing `id` as a terminal or a sub-agent; nil when not that JSON.
+  static func spaceOf(ls: Data, id: String) -> SpaceOf? {
+    guard let d = (try? JSONSerialization.jsonObject(with: ls)) as? [String: Any], let spaces = d["spaces"] as? [Any] else { return nil }
+    var found = Set<String>()
+    for case let s as [String: Any] in spaces {
+      guard let sid = s["id"] as? String, s["machine"] == nil || s["machine"] is NSNull else { continue }
+      for case let t as [String: Any] in s["tabs"] as? [Any] ?? [] {
+        for case let term as [String: Any] in t["terminals"] as? [Any] ?? [] {
+          if term["terminal"] as? String == id || (term["sub_agents"] as? [Any] ?? []).contains(where: { $0 as? String == id }) {
+            found.insert(sid)
+          }
+        }
+      }
+    }
+    if found.count > 1 { return .ambiguous }
+    return found.first.map { .space($0) } ?? SpaceOf.none
+  }
+
+  static func validTabID(_ s: String) -> Bool {
+    s.range(of: "^t[0-9]{1,6}$", options: .regularExpression) != nil
+  }
+
+  /// `@<n>` from the latest read, or a CSS selector of at most 1024 characters.
+  static func validTarget(_ s: String) -> Bool {
+    if s.hasPrefix("@") { return s.range(of: "^@[1-9][0-9]{0,5}$", options: .regularExpression) != nil }
+    return !s.isEmpty && s.count <= 1024
+  }
+
+  static let agentKeys: Set<String> = ["enter", "escape", "tab", "up", "down", "left", "right"]
+  static let textLimit = 32 * 1024
+
+  struct Ask: Equatable {
+    enum Op: String { case open, read, click, type, key, tabs, show, close, shot }
+    var op: Op
+    var tab: String?
+    var url = "", target = "", text = "", key = ""
+  }
+
+  /// One ask file -> what to do, or why not. Each field is typed and limited; unknown fields are ignored.
+  static func parseAsk(_ data: Data) -> Result<Ask, AskError> {
+    guard let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failure(AskError("Not a request")) }
+    guard let o = d["op"] as? String, let op = Ask.Op(rawValue: o) else { return .failure(AskError("Unknown request")) }
+    var a = Ask(op: op)
+    if let t = d["tab"] {
+      guard let s = t as? String, validTabID(s) else { return .failure(AskError("Not a page tab id")) }
+      a.tab = s
+    }
+    func str(_ k: String) -> String? { d[k] as? String }
+    switch op {
+    case .open:
+      guard let u = str("url") else { return .failure(AskError("No address")) }
+      a.url = u
+    case .click, .type:
+      guard let t = str("target"), validTarget(t) else { return .failure(AskError("Not a ref (@<n>) or a selector of at most 1024 characters")) }
+      a.target = t
+      if op == .type {
+        guard let x = str("text"), x.utf8.count <= textLimit else { return .failure(AskError("Text of at most 32 KiB")) }
+        a.text = x
+      }
+    case .key:
+      guard let k = str("key"), agentKeys.contains(k) else { return .failure(AskError("Not a key: enter, escape, tab, up, down, left or right")) }
+      a.key = k
+    case .show, .close:
+      guard a.tab != nil else { return .failure(AskError("No page tab id")) }
+    case .read, .tabs, .shot: break
+    }
+    return .success(a)
+  }
+
+  struct AskError: Error, Equatable {
+    let why: String
+    init(_ w: String) { why = w }
+  }
+
+  /// The space's status line after an agent's ask, or nil for asks that change nothing on screen.
+  static func agentStatus(_ a: Ask) -> String? {
+    switch a.op {
+    case .open: return "Agent: opened a page"
+    case .read: return "Agent: read the page"
+    case .click: return "Agent: clicked"
+    case .type: return "Agent: typed"
+    case .key: return "Agent: pressed \(a.key)"
+    case .shot: return "Agent: took a screenshot"
+    case .tabs, .show, .close: return nil
+    }
+  }
+}
+
+// MARK: Private folders and files
+
+enum Folder {
+  /// Makes `path` a 0700 folder owned by us. Refuses a symlink, a non-folder or someone else's.
+  static func ensure(_ path: String) -> Bool {
+    mkdir(path, 0o700)
+    var st = stat()
+    guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else { return false }
+    if st.st_mode & 0o777 != 0o700 { chmod(path, 0o700) }
+    return true
+  }
+
+  static func writeAtomic(_ path: String, _ data: Data, tmp given: String? = nil) -> Bool {
+    let tmp = given ?? path + ".tmp.\(getpid())"
+    unlink(tmp)
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return false }
+    let ok = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) == $0.count }
+    close(fd)
+    guard ok, rename(tmp, path) == 0 else { unlink(tmp); return false }
+    return true
+  }
+
+  /// A regular file of at most `limit` bytes, opened without following a symlink and without blocking on a FIFO.
+  static func readSmall(_ path: String, limit: Int) -> (Data, Double)? {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), Int(st.st_size) <= limit else { return nil }
+    var buf = [UInt8](repeating: 0, count: Int(st.st_size) + 1)
+    let n = read(fd, &buf, buf.count)
+    guard n >= 0, n <= limit else { return nil }
+    return (Data(buf[0..<n]), mtime(st))
+  }
+
+  static func mtime(_ st: stat) -> Double {
+    Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
   }
 }
 

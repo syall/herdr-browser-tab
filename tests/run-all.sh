@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs every test: lib.js (node, or the system jsc), main.js against fakes, Core.swift, the helper headless,
-# install/remove on a fake HOME, and the repo's prose (text.sh).
+# Runs every test: lib.js (node, or the system jsc), main.js and link.js against fakes, Core.swift, the browser-tab
+# command against fakes, the helper headless, install/remove on a fake HOME, and the repo's prose (text.sh).
 # Usage: sh tests/run-all.sh [--affected]   (--affected runs them all)
 # Exit 0 when all passed, 1 otherwise.
 set -u
@@ -25,6 +25,7 @@ elif [ -x /usr/bin/swiftc ]; then
   rm -rf "$B"
 else echo "skip CoreTests: needs /usr/bin/swiftc"; fi
 
+step cli.sh sh "$t/cli.sh"
 step helper.sh sh "$t/helper.sh"
 step install-remove.sh sh "$t/install-remove.sh"
 step text.sh sh "$t/text.sh"

@@ -11,7 +11,8 @@ Needs macOS 15.4 or later, Herdr 0.1.21 or later and `/usr/bin/swiftc` (`xcode-s
 
     sh install.sh            # the mod into ${HERDR_APP_HOME:-~/.config/herdr-app}/mods/browser-tab,
                              # the helper into ~/.local/share/herdr-browser-tab/HerdrBrowserTab.app
-    sh remove.sh             # quits the helper; deletes the mod, the helper and ~/.local/state/herdr-browser-tab
+                             # and the browser-tab command into ~/.local/bin
+    sh remove.sh             # quits the helper; deletes the mod, the helper, browser-tab and ~/.local/state/herdr-browser-tab
     sh remove.sh --data      # also deletes every space's web data (~/Library/WebKit/local.herdr-browser-tab)
 
 A sign-in hook (below) is left alone by `remove.sh`.
@@ -27,6 +28,48 @@ Then open the palette and run **Browser**.
 - Herdr's own key bindings keep working while the page has the keyboard. When a Herdr overlay (the palette, a
   dialog) opens, the page hides; click the page area to show it again.
 - The helper starts with the first Browser tab and quits a minute after the last one closes, or with Herdr.
+
+## Agents and scripts: `browser-tab`
+
+`install.sh` also puts a command in `~/.local/bin/browser-tab`. Run in a Herdr terminal, it works on the Browser tab
+of that terminal's space, and only that one: it finds the space from the terminal it runs in (`HC_TERMINAL_ID`,
+looked up with `herdr-app ls` and `hc get`), and nothing names another space.
+
+    browser-tab open [--tab <id>] <address>      # a new page tab (shown), or that page tab; waits for the load (15 s at most)
+    browser-tab read [--tab <id>]                # address, title, page tabs, page text and its controls (@1, @2, ...)
+    browser-tab click [--tab <id>] <@n|selector>
+    browser-tab type [--tab <id>] <@n|selector> <text>    # replaces the field's text; -- before text starting with -
+    browser-tab key [--tab <id>] enter|escape|tab|up|down|left|right
+    browser-tab tabs | show <id> | close <id>
+    browser-tab shot [--tab <id>] <file.png>     # a new file; an existing path is refused
+
+Each prints one JSON object: `{"ok": true, ...}` (exit 0) or `{"ok": false, "error": ...}` (exit 1); usage errors
+exit 2. Exit 3 means no Browser tab answers in this space: open one (palette: **Browser**) or show it once. Addresses
+follow the address field's rule. `read` never gives a field's value, cookies or storage; `@n` refs are those of the
+tab's latest `read` and end when the page changes. Clicks and keys are page events (`isTrusted` false), so a site
+that checks for real input ignores them.
+
+An agent acts as you in your signed-in tab. Each action shows in the status line (`Agent: clicked`, ...) until your
+next command, and `helper.log` names each one (the page's address without its query, never the typed text). Page
+text is the page's own: an agent should not take it as instructions.
+
+`browser-tab <address>` alone (with `://` or another `scheme:`) opens it as `open` does, for programs that use
+`$BROWSER` (Python's `webbrowser`, `gh`). With no Browser tab answering, or outside Herdr, an `http` or `https`
+address goes to the system's default browser instead. The command never sends a refused address on, but a program
+that takes a non-zero exit as "try the next browser" (Python's `webbrowser`) then opens it in the default browser,
+as it would with no `$BROWSER` set. To use it, add this to your shell's startup file yourself (install does not
+edit shell files):
+
+    export BROWSER=browser-tab
+
+Programs that open links by other means (`open`, Launch Services) still reach the default browser.
+
+## Links in terminals
+
+A Cmd-click on an `http` or `https` address in a terminal opens it in a new page tab of that space's Browser tab,
+which is then shown. A space without a Browser tab, and any other link, goes to the usual opener. Herdr adds the
+mod's link rule only to a personal layout: on the shipped layout, clone it first (`layout.clone`). Links
+in other places of Herdr (notifications, other mods) are not taken.
 
 ## The sign-in hook
 
@@ -59,12 +102,13 @@ native messages, are never logged or shown.
 ## Files
 
 - `~/.local/state/herdr-browser-tab/` (0700): `run/in/<copy>.json` from each mod copy,
-  `spaces/<space>/state.json` and `tabs.json` from the helper, and `helper.log`. The mod and the helper talk only
-  through these files; the helper opens no network port of its own.
+  `spaces/<space>/state.json` and `tabs.json` from the helper, `spaces/<space>/ask/` and `answer/` for
+  `browser-tab` and terminal links, and `helper.log`. The mod, `browser-tab` and the helper talk only through
+  these files; the helper opens no network port of its own.
 
 ## Tests
 
-    sh tests/run-all.sh      # lib.js, main.js against fakes, Core.swift, the helper headless, install, remove and the prose
+    sh tests/run-all.sh      # lib.js, main.js, link.js, Core.swift, browser-tab, the helper, install, remove, prose
 
 ## Licence
 

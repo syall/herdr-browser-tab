@@ -43,44 +43,6 @@ enum Log {
   }
 }
 
-// MARK: Private folders
-
-enum Folder {
-  /// Makes `path` a 0700 folder owned by us. Refuses a symlink, a non-folder or someone else's.
-  static func ensure(_ path: String) -> Bool {
-    mkdir(path, 0o700)
-    var st = stat()
-    guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == uid else { return false }
-    if st.st_mode & 0o777 != 0o700 { chmod(path, 0o700) }
-    return true
-  }
-
-  static func writeAtomic(_ path: String, _ data: Data) -> Bool {
-    let tmp = path + ".tmp.\(getpid())"
-    unlink(tmp)
-    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-    guard fd >= 0 else { return false }
-    let ok = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) == $0.count }
-    close(fd)
-    guard ok, rename(tmp, path) == 0 else { unlink(tmp); return false }
-    return true
-  }
-
-  /// A regular file of at most `limit` bytes, opened without following a symlink and without blocking on a FIFO.
-  static func readSmall(_ path: String, limit: Int) -> (Data, Double)? {
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-    guard fd >= 0 else { return nil }
-    defer { close(fd) }
-    var st = stat()
-    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == uid, Int(st.st_size) <= limit else { return nil }
-    var buf = [UInt8](repeating: 0, count: Int(st.st_size) + 1)
-    let n = read(fd, &buf, buf.count)
-    guard n >= 0, n <= limit else { return nil }
-    let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
-    return (Data(buf[0..<n]), mtime)
-  }
-}
-
 /// Spawn attributes for a hook or host: its own process group, no inherited descriptors, and SIGTERM and SIGPIPE at
 /// their defaults (the helper ignores both, and a child would inherit that).
 func childAttr(_ attr: inout posix_spawnattr_t?) {
@@ -433,6 +395,9 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
   var evals: [[String: Any]] = []
   var evalCount = 0
   var lastState: Data?
+  /// The status line after an agent's ask, until the person's next command.
+  var agent: String?
+  var asksRefused = false
   var saved: [String] = []
   var savedShown = 0
   weak var app: Helper?
@@ -641,6 +606,10 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
     default: break
     }
     switch c {
+    case .eval, .testKey, .focusPage, .testHideApp, .terminate: break
+    default: agent = nil
+    }
+    switch c {
     case .nav(let text):
       app?.checkWatch()
       switch Core.address(text) {
@@ -688,13 +657,11 @@ final class Space: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDeleg
   }
 
   func changed() {
-    let s = [hookStatus, status].compactMap { $0 }.joined(separator: " · ")
+    let s = [hookStatus, status, agent].compactMap { $0 }.joined(separator: " · ")
     var d: [String: Any] = [
       "v": 1,
       "tabs": tabs.map { t -> [String: Any] in
-        let url = t.view.url?.absoluteString ?? "about:blank"
-        let title = (t.view.title?.isEmpty == false ? t.view.title : nil) ?? (t.view.url?.host ?? "New tab")
-        return ["id": t.id, "title": title, "url": url, "loading": t.view.isLoading]
+        ["id": t.id, "title": title(t), "url": t.view.url?.absoluteString ?? "about:blank", "loading": t.view.isLoading]
       },
       "shown": shown ?? NSNull(),
       "canBack": current?.view.canGoBack ?? false,
@@ -984,6 +951,229 @@ extension Space: WKWebExtensionWindow, WKWebExtensionControllerDelegate {
   }
 }
 
+// MARK: Agents' asks
+
+extension Space {
+  /// Agent scripts run here, apart from the page's own scripts and globals; refs live only in this world.
+  static let agentWorld = WKContentWorld.world(name: "herdr-browser-tab-agent")
+
+  func title(_ t: Tab) -> String {
+    (t.view.title?.isEmpty == false ? t.view.title : nil) ?? (t.view.url?.host ?? "New tab")
+  }
+
+  func page(_ t: Tab) -> [String: Any] {
+    ["tab": t.id, "url": t.view.url?.absoluteString ?? "about:blank", "title": title(t), "loading": t.view.isLoading]
+  }
+
+  func tabList() -> [[String: Any]] {
+    tabs.map { ["id": $0.id, "title": title($0), "url": $0.view.url?.absoluteString ?? "about:blank", "shown": $0.id == shown] }
+  }
+
+  /// Answers left over 60 s are deleted; asks are taken oldest first, each deleted as it is read, and one written
+  /// more than 30 s before it is read is dropped unanswered.
+  func takeAsks(now: Double) {
+    let askDir = folder + "/ask", answerDir = folder + "/answer"
+    guard Folder.ensure(askDir), Folder.ensure(answerDir) else {
+      if !asksRefused { asksRefused = true; Log.line("space \(key): ask folders refused") }
+      return
+    }
+    asksRefused = false
+    var st = stat()
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: answerDir)) ?? [] {
+      let p = answerDir + "/" + name
+      if lstat(p, &st) == 0, now - Folder.mtime(st) > 60 { unlink(p) }
+    }
+    var found: [(Double, String)] = []
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: askDir)) ?? [] where Core.validInputName(name) {
+      if lstat(askDir + "/" + name, &st) == 0 { found.append((Folder.mtime(st), name)) }
+    }
+    for (mtime, name) in found.sorted(by: { $0.0 != $1.0 ? $0.0 < $1.0 : $0.1 < $1.1 }) {
+      let p = askDir + "/" + name
+      let data = Folder.readSmall(p, limit: 64 * 1024)?.0
+      // What cannot be deleted (a planted folder) is left alone and never answered.
+      guard unlink(p) == 0 else { continue }
+      if now - mtime > 30 { Log.line("space \(key): an ask older than 30 s dropped"); continue }
+      guard let d = data else { Log.line("space \(key): an unreadable ask dropped"); continue }
+      let out = answerDir + "/" + name
+      switch Core.parseAsk(d) {
+      case .failure(let e):
+        Log.line("space \(key): agent ask refused")
+        reply(out, ["ok": false, "error": e.why])
+      case .success(let a): run(a, answer: out)
+      }
+    }
+  }
+
+  func reply(_ path: String, _ o: [String: Any]) {
+    guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
+    _ = Folder.writeAtomic(path, d)
+  }
+
+  func run(_ a: Core.Ask, answer out: String) {
+    let target = a.tab.map { id in tabs.first { $0.id == id } } ?? current
+    let done: (Tab?, [String: Any]) -> Void = { [weak self] t, o in
+      guard let self = self else { return }
+      Log.line("space \(self.key): agent \(a.op.rawValue) \(t?.id ?? "-") \(Core.logURL(t?.view.url))")
+      if o["ok"] as? Bool == true, let s = Core.agentStatus(a) { self.agent = s; self.changed() }
+      self.reply(out, o)
+    }
+    let fail: (String) -> Void = { done(target, ["ok": false, "error": $0]) }
+    switch (a.op, target) {
+    case (.tabs, _):
+      done(nil, ["ok": true, "tab": shown ?? NSNull(), "tabs": tabList()])
+    case (_, nil):
+      fail("No page tab \(a.tab ?? "") in this space")
+    case (.open, let t?):
+      var u = ""
+      switch Core.address(a.url) {
+      case .refused(let why): fail(why); return
+      case .url(let ok): u = ok
+      }
+      var tab = t
+      if a.tab != nil {
+        load(u, in: t.view)
+      } else {
+        guard tabs.count < 50 else { fail("At most 50 page tabs in a space"); return }
+        let v = addTab(view: nil, url: u, show: true)
+        guard let n = tabs.first(where: { $0.view === v }) else { return }
+        tab = n
+      }
+      whenLoaded(tab) { [weak self] in
+        guard let self = self else { return }
+        done(tab, ["ok": true].merging(self.page(tab)) { a, _ in a })
+      }
+    case (.show, let t?):
+      show(t.id)
+      done(t, ["ok": true, "tab": shown ?? NSNull(), "tabs": tabList()])
+    case (.close, let t?):
+      closeTab(t.id)
+      done(t, ["ok": true, "tab": shown ?? NSNull(), "tabs": tabList()])
+    case (.shot, let t?):
+      t.view.takeSnapshot(with: nil) { [weak self] img, _ in
+        guard let self = self else { return }
+        guard let img = img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]), png.count <= 20 << 20,
+              Folder.writeAtomic(String(out.dropLast(5)) + ".png", png) else { fail("The page is not on screen: show the Browser tab"); return }
+        done(t, ["ok": true].merging(self.page(t)) { a, _ in a })
+      }
+    case (.read, let t?), (.click, let t?), (.type, let t?), (.key, let t?):
+      let js = [.read: Space.readJS, .click: Space.findJS + Space.clickJS, .type: Space.findJS + Space.typeJS, .key: Space.keyJS][a.op]!
+      t.view.callAsyncJavaScript(js, arguments: ["target": a.target, "text": a.text, "key": a.key], in: nil, in: Space.agentWorld) { [weak self] r in
+        guard let self = self else { return }
+        guard case .success(let v) = r, let d = v as? [String: Any] else { fail("The page did not run the request"); return }
+        if let e = d["error"] as? String { fail(e); return }
+        var o = d.merging(self.page(t)) { a, _ in a }
+        o["ok"] = true
+        if a.op == .read { o["tabs"] = self.tabList() }
+        done(t, o)
+      }
+    }
+  }
+
+  /// Calls `then` once the tab's load has ended (looked at from 0.2 s on), after 15 s, or when the tab is gone.
+  func whenLoaded(_ t: Tab, _ then: @escaping () -> Void) {
+    let end = DispatchTime.now() + 15
+    func check() {
+      if !t.view.isLoading || DispatchTime.now() >= end || !tabs.contains(where: { $0 === t }) { then(); return }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: check)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: check)
+  }
+
+  static let readJS = """
+  const cap = 200000;
+  const all = document.body ? document.body.innerText : "";
+  const refs = new Map();
+  globalThis.herdrRefs = refs;
+  const controls = [];
+  const fields = ["INPUT", "SELECT", "TEXTAREA"];
+  for (const el of document.querySelectorAll("a[href], button, input, select, textarea, [contenteditable], [role=button]")) {
+    if (controls.length >= 300) break;
+    if (el.type === "hidden" || !el.getClientRects().length || getComputedStyle(el).visibility === "hidden") continue;
+    const n = controls.length + 1;
+    refs.set(n, el);
+    const c = { ref: "@" + n, tag: el.tagName.toLowerCase() };
+    if (el.tagName === "INPUT" || el.tagName === "BUTTON") c.type = el.type;
+    const role = el.getAttribute("role");
+    if (role) c.role = role;
+    // A field's own text is its value, which is never answered.
+    const own = fields.includes(el.tagName) || el.isContentEditable ? "" : el.innerText;
+    const label = el.labels && el.labels[0] ? el.labels[0].innerText : "";
+    const name = el.getAttribute("aria-label") || label || own || el.getAttribute("placeholder") || el.getAttribute("title") || "";
+    c.name = name.trim().replace(/\\s+/g, " ").slice(0, 200);
+    controls.push(c);
+  }
+  return { text: all.slice(0, cap), truncated: all.length > cap, controls };
+  """
+
+  /// Sets `el` to the one element `target` names, else returns why not.
+  static let findJS = """
+  let el = null;
+  if (target.startsWith("@")) {
+    const e = globalThis.herdrRefs ? globalThis.herdrRefs.get(Number(target.slice(1))) : null;
+    if (!e || !e.isConnected) return { error: "0 elements match that ref, not 1: read the page again" };
+    el = e;
+  } else {
+    let found;
+    try { found = document.querySelectorAll(target); } catch (e) { return { error: "Not a valid CSS selector" }; }
+    if (found.length !== 1) return { error: found.length + " elements match that selector, not 1" };
+    el = found[0];
+  }
+
+  """
+
+  static let clickJS = """
+  el.scrollIntoView({ block: "center", inline: "center" });
+  if (el.focus) el.focus({ preventScroll: true });
+  const r = el.getBoundingClientRect();
+  const at = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+  const pointer = { ...at, pointerId: 1, isPrimary: true, pointerType: "mouse" };
+  el.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, buttons: 1 }));
+  el.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1 }));
+  el.dispatchEvent(new PointerEvent("pointerup", pointer));
+  el.dispatchEvent(new MouseEvent("mouseup", at));
+  el.dispatchEvent(new MouseEvent("click", { ...at, detail: 1 }));
+  return {};
+  """
+
+  static let typeJS = """
+  const noText = ["checkbox", "radio", "submit", "button", "reset", "file", "image", "hidden", "range", "color"];
+  const field = el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && !noText.includes(el.type));
+  if (!field && !el.isContentEditable) return { error: "That element does not take text" };
+  el.focus();
+  if (field) { try { el.select(); } catch (e) {} }
+  else { const s = getSelection(), range = document.createRange(); range.selectNodeContents(el); s.removeAllRanges(); s.addRange(range); }
+  const typed = document.execCommand("insertText", false, text);
+  if (!typed || (field && el.value !== text)) {
+    if (field) Object.getOwnPropertyDescriptor(el.tagName === "INPUT" ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype, "value").set.call(el, text);
+    else el.textContent = text;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  return {};
+  """
+
+  static let keyJS = """
+  const names = { enter: "Enter", escape: "Escape", tab: "Tab", up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight" };
+  const el = document.activeElement || document.body;
+  const o = { key: names[key], code: names[key], bubbles: true, cancelable: true, composed: true };
+  const go = el.dispatchEvent(new KeyboardEvent("keydown", o));
+  el.dispatchEvent(new KeyboardEvent("keyup", o));
+  if (go && key === "enter") {
+    // Called through the prototype: a field named "requestSubmit" shadows the form's own method.
+    if (el.tagName === "INPUT" && el.form) HTMLFormElement.prototype.requestSubmit.call(el.form);
+    else if (el.tagName === "A" || el.tagName === "BUTTON") el.click();
+  }
+  if (go && key === "tab") {
+    const order = [...document.querySelectorAll("a[href], button, input, select, textarea, [tabindex], [contenteditable]")]
+      .filter((e) => !e.disabled && e.tabIndex >= 0 && e.getClientRects().length);
+    const next = order[(order.indexOf(el) + 1) % order.length];
+    if (next) next.focus();
+  }
+  return {};
+  """
+}
+
 final class RefusalHandler: NSObject, WKScriptMessageHandler {
   weak var space: Space?
   init(_ s: Space) { space = s }
@@ -1162,6 +1352,7 @@ final class Helper: NSObject, NSApplicationDelegate {
       s.shutdown()
       spaces.removeValue(forKey: k)
     }
+    for s in spaces.values where s.ready { s.takeAsks(now: now) }
     if beats.isEmpty && now - lastAlive >= Env.idle { Log.line("idle"); quit() }
     if now - lastWatchCheck >= Env.watchEvery { lastWatchCheck = now; checkWatch() }
     place(live)

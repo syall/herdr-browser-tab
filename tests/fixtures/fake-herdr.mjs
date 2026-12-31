@@ -15,7 +15,7 @@ export function panes() { return world.panes ?? []; }
 export function theme() { return new Proxy({}, { get: () => "color" }); }
 export function window() { return { visible: true }; }
 export function focused() { return { space: world.space.id, tab: world.shownTab, pane: world.herdrPane ?? null }; }
-export function spaces() { return [world.space]; }
+export function spaces() { return world.spaces ?? [world.space]; }
 export function nextCommand() { return new Promise(() => {}); }
 export function watchFolder() { return new Promise(() => {}); }
 
@@ -28,11 +28,18 @@ export async function readTextFile(path) {
 export async function writeTextFile(path, body) { if (world.writeGate) await world.writeGate; world.files.set(path, body); }
 
 // The mod's start(): mkdir, id -u, stat of its five folders, test -d of the helper, open; later pgrep for the
-// helper, which answers from world.pgrepCode (0 found, 1 none, else an error; 0 when unset).
+// helper, which answers from world.pgrepCode (0 found, 1 none, else an error; 0 when unset). stat answers
+// world.statOut when set; mv moves a file in world.files unless world.mvCode is set.
 export async function exec(cmd, args) {
   world.execs = (world.execs ?? []).concat({ cmd, args });
   if (cmd === "/usr/bin/pgrep") return { code: world.pgrepCode ?? 0, stdout: "" };
   if (cmd === "/usr/bin/id") return { code: 0, stdout: "501\n" };
-  if (cmd === "/usr/bin/stat") return { code: 0, stdout: args.slice(2).map(() => "501 Directory").join("\n") + "\n" };
+  if (cmd === "/usr/bin/stat") return { code: 0, stdout: world.statOut ?? args.slice(2).map(() => "501 Directory").join("\n") + "\n" };
+  if (cmd === "/bin/mv") {
+    if (world.mvCode) return { code: world.mvCode, stdout: "" };
+    const [from, to] = args.slice(-2);
+    world.files.set(to, world.files.get(from));
+    world.files.delete(from);
+  }
   return { code: 0, stdout: "" };
 }

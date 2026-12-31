@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-APP, WINS, FAKE, T = sys.argv[1:5]
+APP, WINS, FAKE, T, CLI = sys.argv[1:6]
 HERE = os.path.dirname(os.path.abspath(__file__))
 passed = failed = 0
 
@@ -477,6 +477,7 @@ def run(base):
     late.cmd("newTab")
     ok(wait(lambda: len(fs.st()["tabs"]) == n0 + 1, 5), "R14 a later command is applied")
 
+    agents(A, base, a)
     hosts_running, ext_hook = extensions(A, base)
 
     # R2: cookies and tabs survive a helper restart; spaces never share a store
@@ -579,6 +580,215 @@ def run(base):
     S.launch()
     time.sleep(3)
     ok(not os.listdir(T + "/real-state"), "R15 a symlinked state folder is refused", os.listdir(T + "/real-state"))
+
+
+def agents(A, base, a):
+    """The browser-tab command against this helper, with a fake herdr-app listing spaces spAgA (terminal tAgA) and
+    spAgB (terminal tAgB)."""
+    abin = T + "/agentbin"
+    os.makedirs(abin)
+    ls = {"spaces": [{"id": k, "machine": None, "tabs": [{"id": "tb" + k, "terminals": [{"terminal": t, "sub_agents": []}]}]}
+                     for k, t in [("spAgA", "tAgA"), ("spAgB", "tAgB"), ("spAgGone", "tAgGone")]]}
+    open(abin + "/ls.json", "w").write(json.dumps(ls))
+    open(abin + "/herdr-app", "w").write("#!/bin/sh\n[ \"$1\" = ls ] && cat '%s/ls.json'\n" % abin)
+    os.chmod(abin + "/herdr-app", 0o755)
+    shutil.copy(CLI, abin + "/browser-tab")
+    ca, cb = Copy(A, "spAgA"), Copy(A, "spAgB", shown=False)
+    a.write(shown=False)
+    beat = [a, ca, cb]
+    ok(wait(lambda: ca.shown() and cb.shown(), 15), "agents: two spaces open", (ca.st(), cb.st()))
+
+    def bt(tid, *args, env=None):
+        for c in beat:
+            c.write()
+        e = {"HOME": os.environ["HOME"], "PATH": abin + ":/usr/bin:/bin", "HERDR_BROWSER_TAB_HOME": A.h, "HC_TERMINAL_ID": tid}
+        e.update(env or {})
+        r = subprocess.run([CLI] + list(args), capture_output=True, text=True, env=e, timeout=90, cwd=T)
+        try:
+            out = json.loads(r.stdout)
+        except ValueError:
+            out = None
+        return r.returncode, out or {}, r.stdout + r.stderr
+
+    adir, bdir = A.state + "/spaces/spAgA", A.state + "/spaces/spAgB"
+    b_url = cb.shown()["url"]
+    b_dirs = lambda: [os.stat(bdir + d).st_mtime_ns for d in ("/ask", "/answer") if os.path.isdir(bdir + d)]
+    b_before = b_dirs()
+    first = ca.shown()["id"]
+
+    # open and read back
+    code, o, raw = bt("tAgA", "open", base + "/form")
+    ok(code == 0 and o.get("ok") and o.get("url") == base + "/form" and o.get("title") == "Form page" and o.get("tab") != first
+       and o.get("loading") is False, "open: a new page tab with the fixture's url and title", raw)
+    tab = o.get("tab")
+    ok(ca.st()["shown"] == tab, "open: the new tab is shown", ca.st())
+    code, o, raw = bt("tAgA", "read")
+    names = [c.get("name") for c in o.get("controls", [])]
+    ok(code == 0 and o.get("url") == base + "/form" and o.get("title") == "Form page" and o.get("tab") == tab
+       and "FIXTEXT" in o.get("text", "") and o.get("truncated") is False, "read: the same url, title and the page text", raw)
+    ok(all(n in names for n in ["Name", "Password", "Go", "Next page", "File link", "Notes"]) and all(
+        set(c) <= {"ref", "tag", "type", "role", "name"} for c in o["controls"]), "read: the controls and their names", o.get("controls"))
+    ok([t["id"] for t in o.get("tabs", []) if t.get("shown")] == [tab], "read: the page tabs, this one shown", o.get("tabs"))
+
+    # type, click, refs, counts
+    code, o, raw = bt("tAgA", "type", "#name", "hello")
+    ok(code == 0 and o.get("ok") and ca.eval("return document.getElementById('name').value") == "hello", "type: the input's value is hello", raw)
+    code, o, raw = bt("tAgA", "type", "#pw", "--", "-TOPSECRET")
+    ok(code == 0 and ca.eval("return document.getElementById('pw').value") == "-TOPSECRET", "type -- -text: a value starting with -", raw)
+    code, o, raw = bt("tAgA", "read")
+    ok(code == 0 and "hello" not in raw and "TOPSECRET" not in raw, "read: no control's value in the answer", raw[-300:])
+    refs = {c["name"]: c["ref"] for c in o.get("controls", [])}
+    code, o, raw = bt("tAgA", "click", "#go")
+    ok(code == 0 and ca.eval("return document.getElementById('msg').textContent") == "clicked", "click: the button changes the page text", raw)
+    ca.eval("document.getElementById('msg').textContent = 'before'; return 1")
+    code, o, raw = bt("tAgA", "click", refs.get("Go", "@999"))
+    ok(code == 0 and ca.eval("return document.getElementById('msg').textContent") == "clicked", "click @ref from read", raw)
+    code, o, raw = bt("tAgA", "type", refs.get("Notes", "@999"), "a note")
+    ok(code == 0 and ca.eval("return document.getElementById('ed').innerText") == "a note", "type @ref into a contenteditable", raw)
+    code, o, raw = bt("tAgA", "type", "#go", "x")
+    ok(code == 1 and o.get("error") == "That element does not take text", "type into a button: refused", raw)
+    code, o, raw = bt("tAgA", "click", ".dup")
+    ok(code == 1 and o.get("error") == "2 elements match that selector, not 1", "a selector matching 2: refused with the count", raw)
+    code, o, raw = bt("tAgA", "click", "#nothing")
+    ok(code == 1 and o.get("error") == "0 elements match that selector, not 1", "a selector matching 0: refused with the count", raw)
+    code, o, raw = bt("tAgA", "click", "a[[")
+    ok(code == 1 and o.get("error") == "Not a valid CSS selector", "a bad selector: refused", raw)
+    code, o, raw = bt("tAgA", "read", "--tab", "t999")
+    ok(code == 1 and o.get("error") == "No page tab t999 in this space", "--tab of no page tab: refused", raw)
+
+    # a file: link is cancelled by the page's own rules
+    code, o, raw = bt("tAgA", "click", "#filelink")
+    time.sleep(1)
+    ok(code == 0 and ca.shown()["url"] == base + "/form" and ca.eval("return location.pathname") == "/form",
+       "click on a file: link is cancelled", (raw, ca.st()["status"]))
+
+    # key enter submits the form; an old ref is refused on the new page
+    bt("tAgA", "type", "#name", "hello")
+    code, o, raw = bt("tAgA", "key", "enter")
+    ok(code == 0 and wait(lambda: ca.shown()["url"].startswith(base + "/second?q=hello") and not ca.shown()["loading"], 10),
+       "key enter in the input submits its form", (raw, ca.shown()))
+    code, o, raw = bt("tAgA", "click", refs.get("Go", "@999"))
+    ok(code == 1 and "0 elements match that ref" in o.get("error", ""), "a ref from a read before navigation: refused", raw)
+
+    # tabs, --tab, show, close
+    code, o, raw = bt("tAgA", "open", "--tab", first, base + "/page")
+    ok(code == 0 and o.get("tab") == first and o.get("title") == "Fixture page" and ca.st()["shown"] == tab,
+       "open --tab loads that tab and keeps the shown one", (raw, ca.st()["shown"]))
+    code, o, raw = bt("tAgA", "tabs")
+    ok(code == 0 and [t["id"] for t in o.get("tabs", [])] == [first, tab] and o.get("tab") == tab, "tabs: both page tabs", raw)
+    code, o, raw = bt("tAgA", "show", first)
+    ok(code == 0 and ca.st()["shown"] == first, "show: that tab is shown", raw)
+    bt("tAgA", "show", tab)
+
+    # a screenshot of the shown page
+    code, o, raw = bt("tAgA", "shot", T + "/shot1.png")
+    png = open(T + "/shot1.png", "rb").read(8) if os.path.exists(T + "/shot1.png") else b""
+    ok(code == 0 and o.get("file") == T + "/shot1.png" and png == b"\x89PNG\r\n\x1a\n", "shot: a PNG of the page", raw)
+    ok("Agent: took a screenshot" in ca.st()["status"], "the status line shows the agent's action", ca.st()["status"])
+    code, o, raw = bt("tAgA", "shot", T + "/missing/shot.png")
+    ok(code == 1 and not os.path.exists(T + "/missing") and wait(lambda: not os.listdir(adir + "/answer"), 2),
+       "shot into a missing folder: refused, the helper's PNG deleted", (raw, os.listdir(adir + "/answer")))
+    ca.cmd("reload")
+    ok(wait(lambda: "Agent:" not in ca.st()["status"], 5), "the person's next command clears the agent's status", ca.st()["status"])
+
+    # the $BROWSER form and python's webbrowser open in the space's tab
+    n = len(ca.st()["tabs"])
+    code, o, raw = bt("tAgA", base + "/second?b=1")
+    ok(code == 0 and o.get("url") == base + "/second?b=1" and len(ca.st()["tabs"]) == n + 1, "the $BROWSER form opens a new page tab", raw)
+    for c in beat:
+        c.write()
+    r = subprocess.run(["/usr/bin/python3", "-I", "-m", "webbrowser", base + "/second?w=1"], capture_output=True, text=True, timeout=60,
+                       env={"HOME": os.environ["HOME"], "PATH": abin + ":/usr/bin:/bin", "BROWSER": "browser-tab",
+                            "HERDR_BROWSER_TAB_HOME": A.h, "HC_TERMINAL_ID": "tAgA"})
+    ok(wait(lambda: ca.shown()["url"] == base + "/second?w=1", 10), "BROWSER=browser-tab python3 -m webbrowser opens it in the tab", (r.stdout, r.stderr))
+    last = ca.st()["shown"]
+    code, o, raw = bt("tAgA", "close", last)
+    ok(code == 0 and last not in [t["id"] for t in o.get("tabs", [])] and last not in [t["id"] for t in ca.st()["tabs"]], "close: that page tab is closed", raw)
+
+    # another space is never reached
+    ok(cb.shown()["url"] == b_url and b_dirs() == b_before, "space B's page and folders are untouched by space A's commands", cb.st())
+    code, o, raw = bt("tAgB", "read")
+    ok(code == 0 and o.get("url") == b_url, "space B's own terminal reads space B", raw)
+
+    # planted and stale files
+    ask, answer = adir + "/ask", adir + "/answer"
+    open(T + "/planted.json", "w").write(json.dumps({"op": "close", "tab": first}))
+    os.symlink(T + "/planted.json", ask + "/symlinkaaaaaaaaa.json")
+    os.mkfifo(ask + "/fifoaaaaaaaaaaaa.json")
+    os.mkdir(ask + "/folderaaaaaaaaaa.json")
+    open(ask + "/bigaaaaaaaaaaaaa.json", "w").write(json.dumps({"op": "tabs", "pad": "x" * (65 * 1024)}))
+    open(ask + "/notjsonaaaaaaaaa.json", "w").write("{not json")
+    for nm in ["a.json", ".x.json", "abcdefghij0123456.json"]:
+        open(ask + "/" + nm, "w").write(json.dumps({"op": "tabs"}))
+    open(ask + "/oldaskaaaaaaaaaa.json", "w").write(json.dumps({"op": "tabs"}))
+    os.utime(ask + "/oldaskaaaaaaaaaa.json", (time.time() - 31, time.time() - 31))
+    open(answer + "/oldanswaaaaaaaaa.json", "w").write("{}")
+    os.utime(answer + "/oldanswaaaaaaaaa.json", (time.time() - 61, time.time() - 61))
+    open(answer + "/newanswaaaaaaaaa.json", "w").write("{}")
+    ca.write()
+    gone = lambda nm: not os.path.lexists(ask + "/" + nm)
+    ok(wait(lambda: all(gone(n) for n in ["symlinkaaaaaaaaa.json", "fifoaaaaaaaaaaaa.json", "bigaaaaaaaaaaaaa.json",
+                                          "notjsonaaaaaaaaa.json", "oldaskaaaaaaaaaa.json"]), 5),
+       "a symlink, a FIFO, an oversized, a non-JSON and a 31 s old ask are taken and deleted", os.listdir(ask))
+    ok(A.pid() and os.path.exists(T + "/planted.json") and [t["id"] for t in ca.st()["tabs"]][0] == first,
+       "the symlink was not followed: its target stays, the tab it named is open", ca.st()["tabs"])
+    ans = sorted(os.listdir(answer))
+    ok(ans == ["newanswaaaaaaaaa.json", "notjsonaaaaaaaaa.json"], "only the readable non-JSON ask is answered; an answer 61 s old is deleted", ans)
+    ok(json.load(open(answer + "/notjsonaaaaaaaaa.json")) == {"ok": False, "error": "Not a request"}, "the non-JSON ask's answer")
+    ok(os.path.isdir(ask + "/folderaaaaaaaaaa.json") and all(os.path.exists(ask + "/" + n) for n in ["a.json", ".x.json", "abcdefghij0123456.json"]),
+       "a folder and names that are not ask names are left alone", os.listdir(ask))
+    for nm in ["newanswaaaaaaaaa.json", "notjsonaaaaaaaaa.json"]:
+        os.unlink(answer + "/" + nm)
+
+    # the ask folders: 0755 made 0700; a symlink refused by the command and the helper
+    os.chmod(bdir + "/ask", 0o755)
+    code, o, raw = bt("tAgB", "tabs")
+    ok(code == 0 and stat.S_IMODE(os.lstat(bdir + "/ask").st_mode) == 0o700, "an ask folder 0755 is made 0700", raw)
+    os.makedirs(T + "/elsewhere-ask")
+    os.rmdir(bdir + "/ask")
+    os.symlink(T + "/elsewhere-ask", bdir + "/ask")
+    code, o, raw = bt("tAgB", "tabs")
+    ok(code == 1 and "not private" in o.get("error", "") and not os.listdir(T + "/elsewhere-ask"), "a symlinked ask folder: the command refuses", raw)
+    open(T + "/elsewhere-ask/plantedbbbbbbbbb.json", "w").write(json.dumps({"op": "open", "url": base + "/second"}))
+    n = len(cb.st()["tabs"])
+    time.sleep(2)
+    ok(os.path.exists(T + "/elsewhere-ask/plantedbbbbbbbbb.json") and len(cb.st()["tabs"]) == n and "space spAgB: ask folders refused" in A.log(),
+       "a symlinked ask folder: the helper reads nothing through it", A.log()[-300:])
+    os.unlink(bdir + "/ask")
+
+    # a space the helper does not have open: its asks are never read
+    ghost = A.state + "/spaces/spAgGhost"
+    os.makedirs(ghost + "/ask", mode=0o700)
+    open(ghost + "/ask/ghostaaaaaaaaaaa.json", "w").write(json.dumps({"op": "tabs"}))
+    time.sleep(2)
+    ok(os.path.exists(ghost + "/ask/ghostaaaaaaaaaaa.json") and not os.path.exists(ghost + "/answer"), "asks of a space not open are not read")
+
+    # a helper that takes no asks (stopped here): no answer in 15 s is exit 3 and the ask is deleted
+    hp = A.pid()
+    os.kill(hp, signal.SIGSTOP)
+    try:
+        t0 = time.time()
+        code, o, raw = bt("tAgA", "tabs")
+        took = time.time() - t0
+    finally:
+        os.kill(hp, signal.SIGCONT)
+    ok(code == 3 and o.get("error", "").startswith("No Browser tab is running") and 14 <= took <= 20
+       and not [n for n in os.listdir(ask) if len(n) == 21 and not n.startswith(".") and os.path.isfile(ask + "/" + n)],
+       "an ask not taken in 15 s: exit 3, deleted (%.1f s)" % took, (raw, os.listdir(ask)))
+    code, o, raw = bt("tAgGone", "tabs")
+    ok(code == 3 and not os.path.exists(A.state + "/spaces/spAgGone"), "a space with no Browser tab: exit 3, nothing written", raw)
+
+    # the log names each ask, never the typed text, selectors, page text or query strings
+    log = A.log()
+    ok("space spAgA: agent type " in log and "space spAgA: agent shot " in log and "space spAgA: agent read %s %s/form" % (tab, base) in log,
+       "helper.log has one line per ask", log[-600:])
+    ok(not [w for w in ["hello", "TOPSECRET", "a note", "#name", ".dup", "FIXTEXT", "q=hello", "b=1", "w=1"] if w in log],
+       "helper.log has no typed text, selector, page text or query string", [w for w in ["hello", "TOPSECRET", "#name", "q=hello"] if w in log])
+    lsof = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(A.pid()), "-i"], capture_output=True, text=True).stdout
+    ok(lsof.strip() == "", "the helper has no network socket after the asks", lsof)
+    for c in [ca, cb]:
+        c.close()
+    a.write(shown=True)
 
 
 def ext(c, op, timeout=10, **kw):

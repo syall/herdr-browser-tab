@@ -1,5 +1,6 @@
 #!/bin/sh
-# The helper run headless against a 127.0.0.1 fixture server and a fixture sign-in hook (fixtures/helper_test.py).
+# The helper run headless against a 127.0.0.1 fixture server and a fixture sign-in hook (fixtures/helper_test.py),
+# and the browser-tab command against it.
 # It builds a test copy of the app (bundle id local.herdr-browser-tab.test) and points <state>, the hook and the
 # store salt at a temp folder (HERDR_BROWSER_TAB_HOME). The panel sits far off screen. macOS only.
 # Afterwards it deletes the test bundle id's own WebKit data and puts the clipboard text back (the key tests use it).
@@ -32,4 +33,6 @@ plutil -replace CFBundleIdentifier -string "$id.test-herdr" "$FAKE/Contents/Info
 plutil -replace CFBundleExecutable -string FakeHerdr "$FAKE/Contents/Info.plist"
 /usr/bin/swiftc -O -o "$FAKE/Contents/MacOS/FakeHerdr" "$gen/tests/fixtures/fake-herdr.swift" > "$T/build2.log" 2>&1 || { echo "FAIL fake build"; exit 1; }
 /usr/bin/swiftc -O -o "$T/bin/wins" "$gen/tests/fixtures/wins.swift" > "$T/build3.log" 2>&1 || { echo "FAIL wins build"; exit 1; }
-FAKE_ID=$id.test-herdr /usr/bin/python3 -I "$gen/tests/fixtures/helper_test.py" "$APP" "$T/bin/wins" "$FAKE" "$T"
+/usr/bin/swiftc -O -parse-as-library -o "$T/bin/browser-tab" "$gen/helper/Core.swift" "$gen/helper/Cli.swift" > "$T/build4.log" 2>&1 \
+  || { echo "FAIL browser-tab build"; tail -20 "$T/build4.log"; exit 1; }
+FAKE_ID=$id.test-herdr /usr/bin/python3 -I "$gen/tests/fixtures/helper_test.py" "$APP" "$T/bin/wins" "$FAKE" "$T" "$T/bin/browser-tab"

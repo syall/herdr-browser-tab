@@ -11,7 +11,7 @@ struct CoreTests {
 
   static func main() {
     keys(); uuid(); addresses(); hook(); negotiate(); inputs(); chords(); placement(); crashes()
-    extensionKeys(); owners(); manifests(); frames()
+    extensionKeys(); owners(); manifests(); frames(); agents()
     print("core: \(pass) passed, \(fail) failed")
     exit(fail == 0 ? 0 : 1)
   }
@@ -319,5 +319,58 @@ struct CoreTests {
     ok(Core.nativeFrame(Date()) == nil, "an unencodable message refused")
     ok(Core.nativeFrame(Double.nan) == nil, "NaN refused")
     ok(Core.nativeFrame(String(repeating: "x", count: 100), limit: 50) == nil, "a message over the limit refused")
+  }
+
+  static func agents() {
+    for t in ["t3br", "t2cr", "a_b-C9", String(repeating: "x", count: 64)] { ok(Core.validTerminalID(t), "terminal id \(t)") }
+    for t in ["", "--help", "../t1", "t1 t2", String(repeating: "x", count: 65), "m/t1", "t1\n", "é", "t1;x"] {
+      ok(!Core.validTerminalID(t), "hostile terminal id \(t.debugDescription) refused")
+    }
+    ok(Core.spaceKey("sp1") == "sp1" && Core.spaceKey("mac/sp1") == "mac@sp1", "space keys as the mod makes them")
+    for s in ["a@b", "..", "a/../b", String(repeating: "a", count: 65), "", "a/b/c", "-x", "/sp1"] {
+      ok(Core.spaceKey(s) == nil, "hostile space id \(s.debugDescription) has no key")
+    }
+    let ls = json("""
+    {"spaces": [
+      {"id": "spA", "machine": null, "tabs": [{"id": "tbA", "terminals": [{"terminal": "tA", "sub_agents": ["tSub"]}]}]},
+      {"id": "spB", "machine": null, "tabs": [{"id": "tbB", "terminals": [{"terminal": "tB", "sub_agents": []}, {"terminal": "tTwo"}]}]},
+      {"id": "spC", "tabs": [{"id": "tbC", "terminals": [{"terminal": "tTwo", "sub_agents": []}]}]},
+      {"id": "m/spR", "machine": "m", "tabs": [{"id": "m/tbR", "terminals": [{"terminal": "tRemote", "sub_agents": ["tA"]}]}]}
+    ]}
+    """)
+    ok(Core.spaceOf(ls: ls, id: "tA") == .space("spA"), "a terminal's space (a remote space listing it is ignored)")
+    ok(Core.spaceOf(ls: ls, id: "tSub") == .space("spA"), "a sub-agent's space")
+    ok(Core.spaceOf(ls: ls, id: "tB") == .space("spB"), "space B's terminal")
+    ok(Core.spaceOf(ls: ls, id: "tRemote") == Core.SpaceOf.none, "a terminal in a remote space only: none")
+    ok(Core.spaceOf(ls: ls, id: "tTwo") == .ambiguous, "a terminal listed in two spaces: ambiguous")
+    ok(Core.spaceOf(ls: ls, id: "tNone") == Core.SpaceOf.none, "a terminal in no space: none")
+    for bad in ["", "{not json", "[1]", "{\"spaces\": 3}"] { ok(Core.spaceOf(ls: json(bad), id: "tA") == nil, "ls output \(bad.debugDescription) refused") }
+    ok(Core.spaceOf(ls: json("{\"spaces\": [{\"id\": 7, \"tabs\": []}, \"x\"]}"), id: "tA") == Core.SpaceOf.none, "malformed spaces skipped")
+
+    for t in ["t1", "t0", "t123456"] { ok(Core.validTabID(t), "tab id \(t)") }
+    for t in ["", "t", "t0x", "T1", "t1234567", "../t1", "t1/..", "--tab", " t1", "t-1"] { ok(!Core.validTabID(t), "hostile tab id \(t.debugDescription) refused") }
+    for t in ["@1", "@300", "#f", "button.go", String(repeating: "a", count: 1024)] { ok(Core.validTarget(t), "target \(t.prefix(20))") }
+    for t in ["", "@", "@0", "@-1", "@1x", "@01", "@ 1", String(repeating: "a", count: 1025)] { ok(!Core.validTarget(t), "hostile target \(t.prefix(20).debugDescription) refused") }
+
+    func ask(_ s: String) -> Core.Ask? { if case .success(let a) = Core.parseAsk(json(s)) { return a }; return nil }
+    func why(_ s: String) -> String? { if case .failure(let e) = Core.parseAsk(json(s)) { return e.why }; return nil }
+    ok(ask("{\"op\": \"open\", \"url\": \"https://a.test\"}") == Core.Ask(op: .open, tab: nil, url: "https://a.test"), "an open ask")
+    ok(ask("{\"op\": \"open\", \"url\": \"x\", \"tab\": \"t2\", \"extra\": [1]}")?.tab == "t2", "unknown fields ignored")
+    ok(ask("{\"op\": \"type\", \"target\": \"@3\", \"text\": \"-5\"}") == Core.Ask(op: .type, tab: nil, target: "@3", text: "-5"), "a type ask")
+    ok(ask("{\"op\": \"key\", \"key\": \"enter\"}")?.key == "enter", "a key ask")
+    ok(ask("{\"op\": \"close\", \"tab\": \"t1\"}")?.op == .close, "a close ask")
+    let limit = String(repeating: "x", count: Core.textLimit)
+    ok(ask("{\"op\": \"type\", \"target\": \"#f\", \"text\": \"\(limit)\"}") != nil, "text of exactly 32 KiB")
+    let hostile = [
+      "", "[]", "\"open\"", "{}", "{\"op\": \"OPEN\", \"url\": \"x\"}", "{\"op\": \"eval\", \"js\": \"1\"}", "{\"op\": \"opne\"}",
+      "{\"op\": \"open\"}", "{\"op\": \"open\", \"url\": 7}", "{\"op\": \"read\", \"tab\": \"T1\"}", "{\"op\": \"read\", \"tab\": 1}",
+      "{\"op\": \"read\", \"tab\": \"../t1\"}", "{\"op\": \"click\"}", "{\"op\": \"click\", \"target\": \"@0\"}",
+      "{\"op\": \"click\", \"target\": \"\(String(repeating: "a", count: 1025))\"}", "{\"op\": \"type\", \"target\": \"@1\"}",
+      "{\"op\": \"type\", \"target\": \"@1\", \"text\": \"\(limit)x\"}", "{\"op\": \"key\", \"key\": \"Enter\"}",
+      "{\"op\": \"key\", \"key\": \"f1\"}", "{\"op\": \"show\"}", "{\"op\": \"close\", \"tab\": \"\"}",
+    ]
+    for h in hostile { ok(why(h) != nil, "hostile ask \(h.prefix(50).debugDescription) refused") }
+    ok(Core.agentStatus(Core.Ask(op: .key, key: "tab")) == "Agent: pressed tab", "status after a key")
+    ok(Core.agentStatus(Core.Ask(op: .tabs)) == nil, "listing tabs changes no status")
   }
 }

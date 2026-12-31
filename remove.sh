@@ -1,5 +1,6 @@
 #!/bin/sh
-# Removes the Browser tab: quits the helper, deletes the mod, the helper app and its state folder.
+# Removes the Browser tab: quits the helper, deletes the mod, the helper app, the browser-tab command and the state
+# folder.
 # --data also deletes the helper's WebKit data (cookies, storage and caches of every space).
 # Safe to run twice; touches nothing else (a sign-in hook in ~/.config/herdr-browser-tab is left alone).
 set -u
@@ -18,6 +19,7 @@ fi
 gone() { if [ -e "$1" ] || [ -L "$1" ]; then rm -rf "$1" && echo "deleted $1"; fi; }
 gone "$mods"
 gone "$app"
+gone "$HOME/.local/bin/browser-tab"
 rmdir "$HOME/.local/share/herdr-browser-tab" 2>/dev/null && echo "deleted $HOME/.local/share/herdr-browser-tab"
 gone "$state"
 if [ "$data" = 1 ]; then

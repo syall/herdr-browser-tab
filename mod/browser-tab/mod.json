@@ -3,5 +3,6 @@
   "focusable": true,
   "palette": [
     { "title": "Browser", "command": "tab.new", "args": { "mod": "browser-tab", "name": "Browser" }, "words": "web page internet tab" }
-  ]
+  ],
+  "link_handlers": [{ "kind": "url", "pattern": "(?i)^https?://" }]
 }
